@@ -49,7 +49,7 @@ const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path')
 const putNode = node => tx('nodes', 'readwrite', n => req(n.put(node)));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
-const VERSION = 4;
+const VERSION = 5;
 async function writeFile(parent, name, blob) {
   return tx(['nodes', 'blobs'], 'readwrite', async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
@@ -97,6 +97,7 @@ function sheet(title, sub, items) {
     const box = $('#sheet'), list = $('#sheetItems');
     $('#sheetTitle').textContent = title; $('#sheetSub').textContent = sub || ''; $('#sheetSub').hidden = !sub;
     list.replaceChildren(...items.map(it => {
+      if (it.el) return it.el;
       const b = document.createElement('button');
       if (it.danger) b.className = 'danger';
       b.append(it.label);
@@ -451,7 +452,7 @@ async function loadStore(node) {
     if (stores.has(node.id)) return stores.get(node.id);
     stores.set(node.id, s);
   }
-  s.dark = !!node.dark; s.inline = !node.fullVideo; s.zoom = node.zoom || 1;
+  s.dark = !!node.dark; s.inline = !node.fullVideo; s.zoom = node.zoom || 1; s.mute = !!node.mute; s.volume = node.volume ?? 1;
   return s;
 }
 let pending = new Map(), queued = false, retries = 0;
@@ -589,6 +590,7 @@ $('#viewMenu').onclick = async () => {
   try {
     const id = state.active, n = await getNode(id); if (!n) return;
     const c = await sheet(n.name, '', [
+      { el: soundRow(id) },
       { label: 'Reload', note: 'Games using normal browser storage carry on where they were', value: 'reload' },
       { label: 'Start again', note: 'Back to the title screen. Saves are kept', value: 'fresh' },
       { label: n.dark ? 'Turn off page darkening' : 'Darken this page', value: 'dark' },
@@ -604,6 +606,19 @@ $('#viewMenu').onclick = async () => {
     if (c === 'saves') await savesMenu(n);
   } catch (e) { fail(e); }
 };
+
+/* Mute button and volume slider for the open page. Changes apply while you drag. */
+function soundRow(id) {
+  const s = stores.get(id), row = document.createElement('div'), b = document.createElement('button'), r = document.createElement('input'), o = document.createElement('output');
+  row.className = 'sound'; r.type = 'range'; r.min = 0; r.max = 100; r.step = 5; r.setAttribute('aria-label', 'Volume');
+  const draw = () => { b.textContent = s.mute ? 'Unmute' : 'Mute'; b.setAttribute('aria-pressed', s.mute); r.value = s.mute ? 0 : Math.round(s.volume * 100); o.textContent = s.mute ? 'Muted' : r.value + '%'; };
+  const push = () => { draw(); try { frames.get(id).contentWindow.__hvSound(); } catch (e) {} };
+  const keep = async () => { try { const n = await getNode(id); if (n) await putNode({ ...n, mute: s.mute, volume: s.volume }); } catch (e) { fail(e); } };
+  b.onclick = () => { s.mute = !s.mute; if (!s.mute && !s.volume) s.volume = 1; push(); keep(); };
+  r.oninput = () => { const v = +r.value / 100; s.mute = v === 0; if (v) s.volume = v; push(); };
+  r.onchange = keep;
+  draw(); row.append(b, r, o); return row;
+}
 
 /* ---------- media ---------- */
 let mediaList = [], mediaAt = 0;
@@ -766,11 +781,13 @@ function setPic(z, x, y) {
   pic.z = z; pic.x = clamp(x, -mx, mx); pic.y = clamp(y, -my, my);
   img.style.transform = z === 1 ? '' : `translate(${pic.x}px,${pic.y}px) scale(${z})`;
 }
-{ let d = null, last = 0, lx = 0, ly = 0; const box = $('#mediaBox');
-  box.addEventListener('touchstart', e => { const t = e.touches[0]; d = pic.z > 1 && e.touches.length === 1 ? { x: t.clientX - pic.x, y: t.clientY - pic.y } : null; }, { passive: true });
-  box.addEventListener('touchmove', e => { if (d && e.touches.length === 1) { e.preventDefault(); setPic(pic.z, e.touches[0].clientX - d.x, e.touches[0].clientY - d.y); } }, { passive: false });
+{ let d = null, last = 0, lx = 0, ly = 0, tap = null; const box = $('#mediaBox');
+  box.addEventListener('touchstart', e => { const t = e.touches[0]; tap = e.touches.length === 1 ? { x: t.clientX, y: t.clientY, at: Date.now(), n: mediaAt } : null; d = pic.z > 1 && e.touches.length === 1 ? { x: t.clientX - pic.x, y: t.clientY - pic.y } : null; }, { passive: true });
+  box.addEventListener('touchmove', e => { const m = e.touches[0]; if (tap && Math.hypot(m.clientX - tap.x, m.clientY - tap.y) > 10) tap = null; if (d && e.touches.length === 1) { e.preventDefault(); setPic(pic.z, e.touches[0].clientX - d.x, e.touches[0].clientY - d.y); } }, { passive: false });
   box.addEventListener('touchend', e => {
     if (e.touches.length) return; const t = e.changedTouches[0], now = Date.now();
+    // only two still, quick taps on the same picture count; swipes and pinches never do
+    if (!tap || now - tap.at > 250 || tap.n !== mediaAt || Math.hypot(t.clientX - tap.x, t.clientY - tap.y) > 10) { last = 0; tap = null; return; }
     if (now - last < 320 && Math.hypot(t.clientX - lx, t.clientY - ly) < 30 && $('#slide img')) {
       const b = box.getBoundingClientRect(), cx = t.clientX - b.left - b.width / 2, cy = t.clientY - b.top - b.height / 2;
       pic.z > 1 ? setPic(1, 0, 0) : setPic(2.5, -cx * 1.5, -cy * 1.5); last = 0;

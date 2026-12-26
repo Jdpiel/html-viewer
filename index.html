@@ -132,6 +132,11 @@ small{display:block;color:var(--dim);font-size:13px}
 #sheetItems{margin:14px 0 10px;background:var(--card);border-radius:13px;overflow-y:auto}
 #sheetItems button,#sheetCancel{display:block;width:100%;min-height:52px;padding:11px 16px;text-align:left}
 #sheetItems button+button{border-top:1px solid var(--line)}
+.sound{display:flex;align-items:center;gap:12px;padding:6px 16px 6px 0;border-bottom:1px solid var(--line)}
+#sheetItems .sound button{width:auto;min-width:96px;min-height:48px;color:var(--acc);font-weight:600}
+#sheetItems .sound+button{border-top:0}
+.sound input{flex:1;min-width:0;height:44px;margin:0;accent-color:var(--acc)}
+.sound output{min-width:52px;text-align:right;color:var(--dim);font-size:15px;font-variant-numeric:tabular-nums}
 #sheetCancel{flex:none;text-align:center;font-weight:600;color:var(--acc);background:var(--card);border-radius:13px}
 .danger{color:var(--red)}
 #toast{position:fixed;left:50%;top:calc(60px + env(safe-area-inset-top));transform:translateX(-50%);max-width:88%;width:max-content;background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px;font-size:15px;opacity:0;pointer-events:none;transition:opacity .15s;z-index:20;text-align:center}

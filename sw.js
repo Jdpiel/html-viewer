@@ -1,7 +1,7 @@
 /* HTML Viewer service worker.
    1. Keeps the app itself on the phone so it opens offline.
    2. Serves imported files at run/<fileId>/<path>, so a page can find its own images, videos and scripts. */
-const CACHE = 'html-viewer-v4';
+const CACHE = 'html-viewer-v5';
 const BASE = new URL('./', self.location).pathname;
 const RUN = BASE + 'run/';
 const SHELL = ['./', 'app.js', 'editor.js', 'manifest.webmanifest', 'icon.png'];
@@ -253,15 +253,73 @@ function shim() {
   window.__hvZoom = z => { document.documentElement.style.zoom = z < 1 ? z : ''; };
   if (S.zoom < 1) window.__hvZoom(S.zoom);
 
+  // Mute and volume for everything the page plays.
+  // iPhone ignores a page's volume setting on audio and video, so a level between 0 and 100%
+  // is applied by passing the sound through Web Audio. Muting never needs that.
+  const M = HTMLMediaElement.prototype, info = new WeakMap(), refs = new Set(), gains = new Set();
+  const nMuted = Object.getOwnPropertyDescriptor(M, 'muted'), nVol = Object.getOwnPropertyDescriptor(M, 'volume');
+  const level = () => (S.mute ? 0 : S.volume ?? 1);
+  const probe = document.createElement('audio'); nVol.set.call(probe, .5);
+  const volOK = nVol.get.call(probe) === .5;
+  let ctx = null;
+  const wake = () => { if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); };
+  function media(el) {
+    let i = info.get(el);
+    if (!i) { i = { muted: nMuted.get.call(el), vol: volOK ? nVol.get.call(el) : 1, gain: null }; info.set(el, i); refs.add(new WeakRef(el)); }
+    level() !== 1 && apply(el, i);
+    return i;
+  }
+  const near = el => { const s = el.currentSrc || el.src; return !!s && (/^(blob|data):/.test(s) || s.startsWith(location.origin + '/')); };
+  function apply(el, i) {
+    const l = level(), m = i.muted || l === 0;
+    if (nMuted.get.call(el) !== m) nMuted.set.call(el, m);
+    if (volOK) { nVol.set.call(el, i.vol * l); return; }
+    if (!i.gain && l > 0 && l < 1 && near(el)) {
+      if (!ctx) { ctx = new AudioContext(); ctx.onstatechange = () => { if (ctx.state === 'running') applyAll(); }; }
+      if (ctx.state !== 'running') { wake(); return; } // rerouting now would silence it; runs again once awake
+      const g = ctx.createGain();
+      try { nConnect.call(ctx.createMediaElementSource(el), g); nConnect.call(g, ctx.destination); i.gain = g; } catch (e) { i.gain = null; }
+    }
+    if (i.gain) i.gain.gain.value = i.vol * (l || 1);
+  }
+  const applyAll = () => {
+    for (const r of refs) { const el = r.deref(); if (el) apply(el, info.get(el)); else refs.delete(r); }
+    for (const g of gains) g.gain.value = level();
+  };
+  Object.defineProperty(M, 'muted', { configurable: true, enumerable: true,
+    get() { const i = info.get(this); return i ? i.muted : nMuted.get.call(this); },
+    set(v) { const i = media(this); i.muted = !!v; nMuted.set.call(this, i.muted || level() === 0); } });
+  Object.defineProperty(M, 'volume', { configurable: true, enumerable: true,
+    get() { const i = info.get(this); return i ? i.vol : nVol.get.call(this); },
+    set(v) { nVol.set.call(this, v); const i = media(this); i.vol = +v; apply(this, i); } });
+  const nConnect = window.AudioNode && AudioNode.prototype.connect, nDis = window.AudioNode && AudioNode.prototype.disconnect;
+  if (nConnect) {
+    const masters = new WeakMap();
+    const master = d => {
+      let g = masters.get(d);
+      if (!g) { g = d.context.createGain(); g.gain.value = level(); nConnect.call(g, d); masters.set(d, g); gains.add(g); }
+      return g;
+    };
+    const live = d => d instanceof AudioDestinationNode && d.context instanceof AudioContext;
+    AudioNode.prototype.connect = function (d, ...r) { if (live(d)) { nConnect.call(this, master(d), ...r); return d; } return nConnect.call(this, d, ...r); };
+    AudioNode.prototype.disconnect = function (d, ...r) { return d === undefined ? nDis.call(this) : nDis.call(this, live(d) ? master(d) : d, ...r); };
+  }
+  for (const t of ['touchend', 'click', 'keydown']) window.addEventListener(t, wake, { capture: true, passive: true });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
+  window.__hvSound = () => {
+    applyAll();
+    for (let k = 0; k < window.frames.length; k++) try { window.frames[k].__hvSound(); } catch (e) {}
+  };
+
   // iPhone opens videos full screen unless they are marked to play in the page.
   let inline = S.inline !== false;
   const mark = v => { for (const a of ['playsinline', 'webkit-playsinline']) { if (inline && !v.hasAttribute(a)) { v.setAttribute(a, ''); v.__hv = true; } else if (!inline && v.__hv) v.removeAttribute(a); } };
   const play = HTMLMediaElement.prototype.play;
-  HTMLMediaElement.prototype.play = function () { if (this instanceof HTMLVideoElement) mark(this); return play.call(this); };
+  HTMLMediaElement.prototype.play = function () { if (this instanceof HTMLVideoElement) mark(this); media(this); return play.call(this); };
   new MutationObserver(list => {
     for (const r of list) for (const n of r.addedNodes) {
-      if (n instanceof HTMLVideoElement) mark(n);
-      else if (n.firstElementChild) n.querySelectorAll('video').forEach(mark);
+      if (n instanceof HTMLMediaElement) { if (n instanceof HTMLVideoElement) mark(n); media(n); }
+      else if (n.firstElementChild) n.querySelectorAll('video,audio').forEach(v => { if (v instanceof HTMLVideoElement) mark(v); media(v); });
     }
   }).observe(document, { childList: true, subtree: true });
   window.__hvInline = on => { inline = on; document.querySelectorAll('video').forEach(mark); };
