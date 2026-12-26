@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>HTML Viewer</title>
 <meta name="robots" content="noindex,nofollow">
 <meta name="theme-color" content="#f3f5f1">
@@ -18,13 +18,19 @@
 [data-theme=dark]{--bg:#121614;--card:#1c2220;--ink:#e8eeea;--dim:#9aa8a0;--line:#2d3632;--acc:#6fd3a8;--on:#0d1a14;--red:#ff8a80;--k1:#6fd3a8;--k2:#f0b46c;--k3:#c9a6f5;--k4:#7f8d85;color-scheme:dark}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 [hidden]{display:none!important}
-html,body{height:100%;margin:0;overflow:hidden;overscroll-behavior:none}
+html,body{height:100%;margin:0;overflow:hidden;overscroll-behavior:none;touch-action:pan-x pan-y;background:var(--bg)}
+/* iOS 26 and later blur the top of Home Screen apps unless a solid, fixed, full-width bar sits there */
+:root{--top:max(12px,env(safe-area-inset-top))}
+#topStrip{position:fixed;top:0;left:0;right:0;height:var(--top);background-color:var(--bg);z-index:11;pointer-events:none}
+#backHint{position:fixed;left:0;top:50%;width:44px;height:44px;margin:-22px 0 0 -48px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;font-size:26px;z-index:12;pointer-events:none;opacity:.55}
+#backHint.go{opacity:1;background:var(--acc);color:var(--on)}
+#zoomHint{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);background:#000c;color:#fff;border-radius:12px;padding:12px 20px;font-size:22px;font-weight:600;z-index:12;pointer-events:none}
 body{background:var(--bg);color:var(--ink);font:17px/1.35 -apple-system,system-ui,sans-serif;-webkit-text-size-adjust:100%}
 button,input{font:inherit;color:inherit}
 button{background:none;border:0;padding:0;touch-action:manipulation;cursor:pointer}
 button:disabled{opacity:.35}
 :focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
-.view{position:fixed;inset:0;display:none;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+.view{position:fixed;inset:0;display:none;flex-direction:column;padding:var(--top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
 [data-view=library] #library,[data-view=viewer] #viewer,[data-view=code] #code,[data-view=media] #media{display:flex}
 .bar{display:flex;align-items:center;min-height:48px;gap:2px;padding:0 6px;border-bottom:1px solid var(--line);flex:none}
 .bar button{min-width:44px;height:44px;padding:0 9px;color:var(--acc);white-space:nowrap}
@@ -92,13 +98,13 @@ small{display:block;color:var(--dim);font-size:13px}
 #stage{position:relative;flex:1;overflow:hidden;background:#fff}
 #stage iframe{position:absolute;top:0;left:0;width:100%;height:100%;border:0;transform-origin:0 0;visibility:hidden;pointer-events:none}
 #stage iframe.on{visibility:visible;pointer-events:auto}
-.full #viewer .bar{display:none}.full #viewer{padding-top:0}
-#showBar{display:none;position:absolute;right:10px;top:calc(8px + env(safe-area-inset-top));width:44px;height:44px;border-radius:50%;background:#0009;color:#fff;font-size:20px;opacity:.55;z-index:2}
+.full #viewer .bar{display:none}
+#showBar{display:none;position:absolute;right:10px;top:calc(8px + var(--top));width:44px;height:44px;border-radius:50%;background:#0009;color:#fff;font-size:20px;opacity:.55;z-index:2}
 .full #showBar{display:block}
 /* code */
 #codeBox{flex:1;min-height:0;overflow:hidden;background:var(--card)}
 #code .bar{gap:0}#code .bar h1{font-size:15px}
-.cm-editor{height:100%;font-size:14px;color:var(--ink)}
+.cm-editor{height:100%;font-size:var(--code,14px);color:var(--ink)}
 .cm-editor.cm-focused{outline:none!important}
 .cm-editor .cm-scroller{font-family:ui-monospace,Menlo,monospace;line-height:1.5;padding-bottom:env(safe-area-inset-bottom)}
 .cm-editor .cm-gutters{background:var(--card);color:var(--dim);border-right:1px solid var(--line)}
@@ -112,6 +118,7 @@ small{display:block;color:var(--dim);font-size:13px}
 .tok-keyword,.tok-typeName{color:var(--k1)}.tok-string,.tok-string2{color:var(--k2)}.tok-propertyName,.tok-number,.tok-bool,.tok-atom{color:var(--k3)}.tok-comment,.tok-meta,.tok-punctuation{color:var(--k4)}
 /* media */
 #mediaBox{flex:1;min-height:0;overflow:hidden;background:var(--bg);touch-action:pan-y pinch-zoom}
+#slide img{will-change:auto;transform-origin:50% 50%}
 #slide{width:100%;height:100%;padding:8px;display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr);place-items:center;transition:transform .18s ease-out}
 #mediaBox img,#mediaBox video{max-width:100%;max-height:100%;min-height:0;object-fit:contain}
 #mediaBox audio{width:min(100%,420px)}
@@ -133,6 +140,7 @@ small{display:block;color:var(--dim);font-size:13px}
 </style>
 </head>
 <body data-view="library">
+<div id="topStrip"></div>
 <main id="library" class="view">
   <header class="bar"><button id="up" class="glyph" aria-label="Up one folder" hidden>‹</button><h1 id="folderName">Files</h1><button class="themeBtn glyph"></button><button id="add" class="glyph" aria-label="Add files">＋</button></header>
   <div id="scroll">
@@ -161,6 +169,7 @@ small{display:block;color:var(--dim);font-size:13px}
 </section>
 <div id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle"><div id="panel"><h2 id="sheetTitle"></h2><p id="sheetSub"></p><div id="sheetItems"></div><button id="sheetCancel">Cancel</button></div></div>
 <div id="toast" role="status"></div>
+<div id="backHint" aria-hidden="true">‹</div><div id="zoomHint" hidden></div>
 <script src="app.js"></script>
 </body>
 </html>

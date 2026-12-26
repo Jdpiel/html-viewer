@@ -49,7 +49,7 @@ const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path')
 const putNode = node => tx('nodes', 'readwrite', n => req(n.put(node)));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
-const VERSION = 2;
+const VERSION = 4;
 async function writeFile(parent, name, blob) {
   return tx(['nodes', 'blobs'], 'readwrite', async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
@@ -140,6 +140,7 @@ function setTheme(t) {
   $('meta[name=theme-color]').content = t === 'dark' ? '#121614' : '#f3f5f1';
   document.querySelectorAll('.themeBtn').forEach(b => { b.textContent = t === 'dark' ? '☀' : '☾'; b.setAttribute('aria-label', t === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'); });
   try { localStorage.setItem('hv-theme', t); } catch (e) {}
+  const strip = $('#topStrip'); strip.style.display = 'none'; requestAnimationFrame(() => { strip.style.display = ''; }); // makes iOS re-read the colour
 }
 document.querySelectorAll('.themeBtn').forEach(b => { b.onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); });
 
@@ -450,7 +451,7 @@ async function loadStore(node) {
     if (stores.has(node.id)) return stores.get(node.id);
     stores.set(node.id, s);
   }
-  s.dark = !!node.dark; s.inline = !node.fullVideo;
+  s.dark = !!node.dark; s.inline = !node.fullVideo; s.zoom = node.zoom || 1;
   return s;
 }
 let pending = new Map(), queued = false, retries = 0;
@@ -475,6 +476,7 @@ window.HV = {
     if (!queued) { queued = true; queueMicrotask(flush); }
   },
   toast,
+  gestures: (w, id) => gestures(w, id),
   download(id, name, data) {
     name = String(name).replace(/[\/\\:]/g, '-');
     const blob = new Blob([data]);
@@ -517,7 +519,8 @@ async function wipe(id) {
 
 /* ---------- viewer and tabs ---------- */
 const frames = new Map();   // file id -> iframe, oldest first
-const KEEP = 3;             // pages kept running; older ones reopen where they left off
+const KEEP = 3;             // small pages kept running; older ones reopen where they left off
+const BIG = 15 * 1048576;   // a large game runs alone, because iOS closes apps that use too much memory
 function dropFrame(id) { const f = frames.get(id); if (f) { f.remove(); frames.delete(id); } }
 async function openTab(n) {
   if (!state.tabs.some(t => t.id === n.id)) state.tabs.push(n);
@@ -543,9 +546,16 @@ async function activate(id) {
     const on = k === id; x.classList.toggle('on', on);
     if (!on) try { x.contentDocument.querySelectorAll('video,audio').forEach(m => m.pause()); } catch (e) {}
   }
-  while (frames.size > KEEP) dropFrame(frames.keys().next().value);
+  f.dataset.size = n.size;
+  const heavy = [...frames.values()].reduce((a, x) => a + +x.dataset.size, 0) > BIG;
+  while (frames.size > (heavy ? 1 : KEEP)) dropFrame(frames.keys().next().value);
 }
-function zoom(f, z) { f.style.width = f.style.height = 100 / z + '%'; f.style.transform = z === 1 ? '' : `scale(${z})`; }
+function zoom(f, z) {
+  const out = Math.max(1, z);
+  f.dataset.zoom = z; f.dataset.scale = out;
+  f.style.width = f.style.height = 100 / out + '%'; f.style.transform = out === 1 ? '' : `scale(${out})`;
+  try { if (f.contentWindow.__hvZoom) f.contentWindow.__hvZoom(z); } catch (e) {}
+}
 function drawTabs() {
   $('#tabs').replaceChildren(...state.tabs.map(t => {
     const d = document.createElement('div'), b = document.createElement('button'), x = document.createElement('button');
@@ -583,13 +593,13 @@ $('#viewMenu').onclick = async () => {
       { label: 'Start again', note: 'Back to the title screen. Saves are kept', value: 'fresh' },
       { label: n.dark ? 'Turn off page darkening' : 'Darken this page', value: 'dark' },
       { label: n.fullVideo ? 'Play videos in the page' : 'Play videos full screen', note: n.fullVideo ? 'Now: full screen' : 'Now: in the page', value: 'video' },
-      { label: 'Page size', note: Math.round((n.zoom || 1) * 100) + '%', value: 'zoom' },
+      { label: 'Page size', note: Math.round((+frames.get(id)?.dataset.zoom || n.zoom || 1) * 100) + '%', value: 'zoom' },
       { label: 'View or edit code', value: 'code' }, { label: 'Game saves', value: 'saves' }]);
     if (c === 'reload') { dropFrame(id); await activate(id); }
     if (c === 'fresh') { dropFrame(id); const s = stores.get(id); for (const k of [...s.ss.keys()]) { s.ss.delete(k); HV.put(id, 'ss', k, null); } await activate(id); }
     if (c === 'dark') { n.dark = !n.dark; await putNode(n); stores.get(id).dark = n.dark; frames.get(id).contentWindow.__hvDark(n.dark); }
     if (c === 'video') { n.fullVideo = !n.fullVideo; await putNode(n); stores.get(id).inline = !n.fullVideo; frames.get(id).contentWindow.__hvInline(!n.fullVideo); toast(n.fullVideo ? 'Videos will open full screen' : 'Videos will play in the page'); }
-    if (c === 'zoom') { const z = await sheet('Page size', 'Smaller sizes help with pages made for computers.', [.4, .5, .67, .8, 1, 1.25, 1.5].map(v => ({ label: v * 100 + '%', value: v }))); if (z) { n.zoom = z; await putNode(n); zoom(frames.get(id), z); } }
+    if (c === 'zoom') { const z = await sheet('Page size', 'You can also pinch the page. Smaller sizes help with pages made for computers.', [.5, .67, .8, 1, 1.25, 1.5, 2, 3].map(v => ({ label: v * 100 + '%', value: v }))); if (z) setZoom(id, z); }
     if (c === 'code') await openCode(n);
     if (c === 'saves') await savesMenu(n);
   } catch (e) { fail(e); }
@@ -597,6 +607,10 @@ $('#viewMenu').onclick = async () => {
 
 /* ---------- media ---------- */
 let mediaList = [], mediaAt = 0;
+let ed = null;
+const EDGE = 26;
+const pic = { z: 1, x: 0, y: 0 };
+const resetPic = () => { pic.z = 1; pic.x = pic.y = 0; };
 const loaded = new Map();   // file id -> Promise of {el, url}; the current file and its neighbours
 async function buildMedia(n) {
   const blob = await getBlob(n.id), k = mediaKind(n.name), el = document.createElement(k === 'image' ? 'img' : k);
@@ -624,7 +638,7 @@ async function showMedia(dir) {
   const { el } = await getMedia(n);
   if (at !== mediaAt || state.view !== 'media') return;
   const old = $('#slide').firstElementChild; if (old && old !== el && old.pause) old.pause();
-  const slide = $('#slide'); slide.replaceChildren(el);
+  resetPic(); const slide = $('#slide'); slide.replaceChildren(el); el.style.transform = '';
   slide.style.transition = 'none'; slide.style.transform = `translateX(${dir * 60}%)`; slide.offsetWidth;
   slide.style.transition = ''; slide.style.transform = '';
   for (const x of near) if (mediaKind(x.name) === 'image') getMedia(x).catch(() => {});
@@ -642,7 +656,8 @@ document.addEventListener('keydown', e => { if (state.view === 'media' && !e.tar
 { // swipe left or right; the bottom strip of a player stays free for its scrubber
   const box = $('#mediaBox'), slide = $('#slide'); let s = null;
   box.addEventListener('touchstart', e => {
-    s = null; if (e.touches.length !== 1 || (window.visualViewport && visualViewport.scale > 1.05)) { slide.style.transition = slide.style.transform = ''; return; }
+    s = null; if (e.touches.length !== 1) { slide.style.transition = slide.style.transform = ''; return; }
+    if (pic.z > 1 || e.touches[0].clientX < EDGE) return;
     const t = e.touches[0], m = e.target.closest('video,audio');
     if (m && (m.tagName === 'AUDIO' || t.clientY > m.getBoundingClientRect().bottom - 64)) return;
     s = { x: t.clientX, y: t.clientY, dx: 0, go: false };
@@ -661,8 +676,110 @@ document.addEventListener('keydown', e => { if (state.view === 'media' && !e.tar
   box.addEventListener('touchend', end); box.addEventListener('touchcancel', end);
 }
 
+/* ---------- gestures: swipe back from the left edge, and pinch ---------- */
+function goBack() {
+  if (sheetDone) return sheetDone(null);
+  if (state.view === 'viewer') $('#toFiles').click();
+  else if (state.view === 'code') $('#codeBack').click();
+  else if (state.view === 'media') $('#mediaBack').click();
+  else if (!$('#up').hidden) $('#up').click();
+}
+const canGoBack = () => !!sheetDone || state.view !== 'library' || !$('#up').hidden;
+let zoomT;
+function zoomHint(z) { const h = $('#zoomHint'); h.hidden = false; h.textContent = Math.round(z * 100) + '%'; clearTimeout(zoomT); zoomT = setTimeout(() => { h.hidden = true; }, 700); }
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const span = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+
+/* win is this window, or the window of a page in the viewer (then id is its file). */
+function gestures(win, id) {
+  const hint = $('#backHint');
+  const scale = () => id && frames.get(id) ? +frames.get(id).dataset.scale || 1 : 1; // how much the frame itself is enlarged
+  let edge = null, pinch = null;
+  const endEdge = () => { edge = null; hint.style.transform = ''; hint.classList.remove('go'); };
+  const on = (n, f, passive = true) => win.addEventListener(n, f, { capture: true, passive });
+  on('gesturestart', e => e.preventDefault(), false);
+  on('touchstart', e => {
+    const t = e.touches;
+    if (t.length === 2) {
+      endEdge(); const k = scale();
+      const target = id ? 'page' : state.view === 'code' ? 'code' : state.view === 'media' && $('#slide img') ? 'pic' : null;
+      if (!target) return;
+      const x = (t[0].clientX + t[1].clientX) / 2, y = (t[0].clientY + t[1].clientY) / 2;
+      pinch = { target, d: span(t), r: 1, x, y, z: target === 'page' ? +frames.get(id).dataset.zoom || 1 : target === 'code' ? codeSize : pic.z, px: pic.x, py: pic.y };
+      if (target === 'page') { pinch.el = win.document.elementFromPoint(x, y); if (pinch.el) { const b = pinch.el.getBoundingClientRect(); pinch.fx = (x - b.left) / (b.width || 1); pinch.fy = (y - b.top) / (b.height || 1); } }
+    } else if (t.length === 1 && t[0].clientX * scale() < EDGE && canGoBack()) edge = { x: t[0].clientX, y: t[0].clientY, dx: 0, go: false };
+    else edge = null;
+  });
+  on('touchmove', e => {
+    const t = e.touches;
+    if (pinch && t.length === 2) {
+      pinch.r = span(t) / pinch.d;
+      if (pinch.target === 'page') zoomHint(pageZoom(pinch));
+      else if (pinch.target === 'code') setCodeSize(pinch.z * pinch.r);
+      else { const z = clamp(pinch.z * pinch.r, 1, 5), b = $('#mediaBox').getBoundingClientRect(), cx = pinch.x - b.left - b.width / 2, cy = pinch.y - b.top - b.height / 2, q = z / pinch.z; setPic(z, cx - (cx - pinch.px) * q, cy - (cy - pinch.py) * q); }
+      return;
+    }
+    if (!edge || t.length !== 1) return;
+    const k = scale(), dx = (t[0].clientX - edge.x) * k, dy = (t[0].clientY - edge.y) * k;
+    if (!edge.go) { if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return; if (Math.abs(dy) > dx) { edge = null; return; } edge.go = true; }
+    edge.dx = dx;
+    hint.style.transform = `translateX(${clamp(dx, 0, 80) * .8}px)`; hint.classList.toggle('go', dx > 70);
+  });
+  on('touchend', e => {
+    if (pinch && e.touches.length < 2) {
+      const p = pinch; pinch = null;
+      if (p.target === 'page') { const z = pageZoom(p); if (z !== p.z) { setZoom(id, z); keepSpot(win, p, p.z, z); } }
+    }
+    if (edge) { const go = edge.go && edge.dx > 70; endEdge(); if (go) goBack(); }
+  });
+  on('touchcancel', () => { pinch = null; endEdge(); });
+}
+/* Pinching a page changes the size it is laid out at. Text re-wraps to fit, and memory use stays about the same. */
+const pageZoom = p => { const z = clamp(p.z * p.r, .4, 3); return Math.abs(z - 1) < .06 ? 1 : Math.round(z * 20) / 20; };
+const zoomSave = new Map();
+function setZoom(id, z) {
+  const f = frames.get(id); if (!f) return;
+  for (const k of [...frames.keys()]) if (k !== id) dropFrame(k); // free memory first
+  zoom(f, z); stores.get(id).zoom = z;
+  clearTimeout(zoomSave.get(id)); // remembered only once it has proved stable
+  zoomSave.set(id, setTimeout(async () => { try { const n = await getNode(id); if (n) await putNode({ ...n, zoom: z }); } catch (e) {} }, 2500));
+}
+function keepSpot(win, p, from, to) {
+  requestAnimationFrame(() => { try {
+    if (!p.el || !p.el.isConnected) return;
+    if (from < 1 || to < 1) { if (p.el.getBoundingClientRect().height < win.innerHeight * 3 && p.el !== win.document.body) p.el.scrollIntoView({ block: 'center' }); return; }
+    const b = p.el.getBoundingClientRect(), k = from / to;
+    let dx = b.left + b.width * p.fx - p.x * k, dy = b.top + b.height * p.fy - p.y * k;
+    for (let e = p.el; e && (Math.abs(dx) > 1 || Math.abs(dy) > 1); e = e.parentElement) { const x = e.scrollLeft, y = e.scrollTop; e.scrollLeft += dx; e.scrollTop += dy; dx -= e.scrollLeft - x; dy -= e.scrollTop - y; }
+  } catch (e) {} });
+}
+gestures(window);
+
+let codeSize = 14; try { codeSize = +localStorage.getItem('hv-code') || 14; } catch (e) {}
+function setCodeSize(v) { codeSize = clamp(v, 9, 30); document.documentElement.style.setProperty('--code', codeSize.toFixed(1) + 'px'); if (ed) ed.view.requestMeasure(); try { localStorage.setItem('hv-code', codeSize); } catch (e) {} }
+setCodeSize(codeSize);
+
+/* Zooming a picture: pinch or double-tap, then drag to look around. */
+function setPic(z, x, y) {
+  const img = $('#slide img'); if (!img) return;
+  const b = $('#mediaBox').getBoundingClientRect(), mx = Math.max(0, (img.offsetWidth * z - b.width) / 2), my = Math.max(0, (img.offsetHeight * z - b.height) / 2);
+  pic.z = z; pic.x = clamp(x, -mx, mx); pic.y = clamp(y, -my, my);
+  img.style.transform = z === 1 ? '' : `translate(${pic.x}px,${pic.y}px) scale(${z})`;
+}
+{ let d = null, last = 0, lx = 0, ly = 0; const box = $('#mediaBox');
+  box.addEventListener('touchstart', e => { const t = e.touches[0]; d = pic.z > 1 && e.touches.length === 1 ? { x: t.clientX - pic.x, y: t.clientY - pic.y } : null; }, { passive: true });
+  box.addEventListener('touchmove', e => { if (d && e.touches.length === 1) { e.preventDefault(); setPic(pic.z, e.touches[0].clientX - d.x, e.touches[0].clientY - d.y); } }, { passive: false });
+  box.addEventListener('touchend', e => {
+    if (e.touches.length) return; const t = e.changedTouches[0], now = Date.now();
+    if (now - last < 320 && Math.hypot(t.clientX - lx, t.clientY - ly) < 30 && $('#slide img')) {
+      const b = box.getBoundingClientRect(), cx = t.clientX - b.left - b.width / 2, cy = t.clientY - b.top - b.height / 2;
+      pic.z > 1 ? setPic(1, 0, 0) : setPic(2.5, -cx * 1.5, -cy * 1.5); last = 0;
+    } else { last = now; lx = t.clientX; ly = t.clientY; }
+  });
+}
+
 /* ---------- code ---------- */
-let ed = null, edNode = null, edFrom = 'library', dirty = false, editorJS = null, edLocked = false;
+let edNode = null, edFrom = 'library', dirty = false, editorJS = null, edLocked = false;
 const loadEditor = () => editorJS ||= new Promise((ok, no) => { const s = document.createElement('script'); s.src = 'editor.js'; s.onload = ok; s.onerror = () => { editorJS = null; no(Error('The editor could not load')); }; document.head.append(s); });
 async function openCode(n, edit = false) {
   if (n.size > 60 * 1048576 && !confirm(`This file is ${size(n.size)}. Opening its code may run the app out of memory. Open anyway?`)) return;
@@ -705,7 +822,14 @@ $('#codeView').onclick = async () => { try { if (dirty) await saveCode(); const 
   const s = await tx('meta', 'readonly', m => req(m.get('state')));
   if (s) { state.tabs = (await Promise.all(s.tabs.map(getNode))).filter(Boolean); state.active = s.active; }
   drawTabs();
-  if (s && s.view === 'viewer' && state.tabs.some(t => t.id === s.active)) await activate(s.active);
+  if (s && s.view === 'viewer' && state.tabs.some(t => t.id === s.active)) {
+    // If the last two starts ended in a crash, open the file list instead of crashing again.
+    let n = 0; try { n = +localStorage.getItem('hv-starts') || 0; localStorage.setItem('hv-starts', n + 1); } catch (e) {}
+    const calm = () => { try { localStorage.setItem('hv-starts', 0); } catch (e) {} };
+    setTimeout(calm, 12000); document.addEventListener('visibilitychange', () => { if (document.hidden) calm(); });
+    if (n >= 2) { calm(); toast('The last page kept crashing, so it was not reopened.', 7000); saveState(); }
+    else await activate(s.active);
+  }
   await openFolder('root');
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent), app = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   $('#install').hidden = !(ios && !app);

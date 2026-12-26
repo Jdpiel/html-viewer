@@ -1,7 +1,7 @@
 /* HTML Viewer service worker.
    1. Keeps the app itself on the phone so it opens offline.
    2. Serves imported files at run/<fileId>/<path>, so a page can find its own images, videos and scripts. */
-const CACHE = 'html-viewer-v2';
+const CACHE = 'html-viewer-v4';
 const BASE = new URL('./', self.location).pathname;
 const RUN = BASE + 'run/';
 const SHELL = ['./', 'app.js', 'editor.js', 'manifest.webmanifest', 'icon.png'];
@@ -239,6 +239,19 @@ function shim() {
     const ua = navigator.userAgent + ' Safari/604.1';
     Object.defineProperty(Navigator.prototype, 'userAgent', { configurable: true, get: () => ua });
   }
+
+  // Pinching is handled by the viewer: magnifying a whole game makes iPhone run out of memory.
+  if (host.gestures) {
+    host.gestures(window, id);
+    const s = document.createElement('style');
+    s.textContent = 'html{touch-action:pan-x pan-y}';
+    document.documentElement.append(s);
+  }
+
+  // Sizes below 100% are applied inside the page. Shrinking the frame from outside makes
+  // WebKit think most of the page is off screen, and it then pauses GIFs and animated WebPs.
+  window.__hvZoom = z => { document.documentElement.style.zoom = z < 1 ? z : ''; };
+  if (S.zoom < 1) window.__hvZoom(S.zoom);
 
   // iPhone opens videos full screen unless they are marked to play in the page.
   let inline = S.inline !== false;
