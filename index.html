@@ -31,7 +31,7 @@ button{background:none;border:0;padding:0;touch-action:manipulation;cursor:point
 button:disabled{opacity:.35}
 :focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
 .view{position:fixed;inset:0;display:none;flex-direction:column;padding:var(--top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
-[data-view=library] #library,[data-view=viewer] #viewer,[data-view=code] #code,[data-view=media] #media{display:flex}
+[data-view=library] #library,[data-view=viewer] #viewer,[data-view=code] #code,[data-view=media] #media,[data-view=storage] #storage{display:flex}
 .bar{display:flex;align-items:center;min-height:48px;gap:2px;padding:0 6px;border-bottom:1px solid var(--line);flex:none}
 .bar button{min-width:44px;height:44px;padding:0 9px;color:var(--acc);white-space:nowrap}
 .bar h1{flex:1;min-width:0;margin:0;font-size:17px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 6px}
@@ -52,9 +52,9 @@ i.dir{color:var(--k2)}i.html{color:var(--k1)}i.media{color:var(--k3)}i.other{col
 .row b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;font-weight:500}
 small{display:block;color:var(--dim);font-size:13px}
 /* layout switch, icons and previews */
-#look{display:flex;justify-content:space-between;margin-bottom:12px}
+#look{display:flex;justify-content:space-between;gap:8px;margin-bottom:12px}
 .seg{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}
-#look button{min-height:44px;padding:0 16px;font-size:15px;color:var(--dim)}
+#look button{min-height:44px;padding:0 13px;white-space:nowrap;font-size:15px;color:var(--dim)}
 .chip{border:1px solid var(--line);border-radius:10px;background:var(--card)}
 #look [aria-pressed=true]{background:var(--acc);color:var(--on);font-weight:600}
 #list li{position:relative}
@@ -124,6 +124,21 @@ small{display:block;color:var(--dim);font-size:13px}
 #mediaBox audio{width:min(100%,420px)}
 #media .foot{justify-content:space-between;border:0;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
 #mediaCount{color:var(--dim);font-size:15px}
+/* storage */
+:root{--g1:#17694c;--g2:#c77d1e;--g3:#6a3d9a;--g4:#2b74b8;--g5:#7d8a83;--g6:#b8425a;--g7:#a9b5ae}
+[data-theme=dark]{--g1:#4fbf92;--g2:#e5a250;--g3:#b18ae6;--g4:#66a8e4;--g5:#8c9a92;--g6:#e87b90;--g7:#56635c}
+.g1{background:var(--g1)}.g2{background:var(--g2)}.g3{background:var(--g3)}.g4{background:var(--g4)}.g5{background:var(--g5)}.g6{background:var(--g6)}.g7{background:var(--g7)}
+.stScroll{flex:1;overflow-y:auto;padding:16px 14px calc(32px + env(safe-area-inset-bottom))}
+#stTotal{margin:0 2px 12px;font-size:34px;font-weight:700;letter-spacing:-.02em}
+#stBar{display:flex;gap:2px;height:22px;border-radius:7px;overflow:hidden;background:var(--line)}#stBar i{flex-basis:0;min-width:3px}
+#stKinds{list-style:none;margin:12px 2px;padding:0}#stKinds li{display:flex;align-items:center;gap:10px;padding:5px 0}#stKinds i{width:12px;height:12px;border-radius:3px}#stKinds b{margin-left:auto;font-weight:600;font-variant-numeric:tabular-nums}
+#stFree{margin:0 2px;color:var(--dim);font-size:14px}
+#stClear{min-height:44px;color:var(--acc);padding:0 2px}
+.stScroll h2{font-size:17px;margin:24px 2px 8px}
+.stList{list-style:none;margin:0;padding:0;background:var(--card);border-radius:14px;overflow:hidden}.stList li+li{border-top:1px solid var(--line)}
+.srow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;width:100%;padding:11px 14px;text-align:left;align-items:center}.srow:active{background:var(--line)}
+.srow b{display:block;font-weight:500;overflow-wrap:anywhere}.srow small{overflow-wrap:anywhere}.srow em{font-style:normal;font-variant-numeric:tabular-nums}
+.srow u{grid-column:1/-1;height:4px;border-radius:2px;background:var(--line);overflow:hidden}.srow u i{display:block;height:100%;background:var(--acc)}
 /* sheet and toast */
 #sheet{position:fixed;inset:0;background:#0007;display:none;align-items:flex-end;z-index:10}
 #sheet.on{display:flex}
@@ -147,11 +162,11 @@ small{display:block;color:var(--dim);font-size:13px}
 <body data-view="library">
 <div id="topStrip"></div>
 <main id="library" class="view">
-  <header class="bar"><button id="up" class="glyph" aria-label="Up one folder" hidden>‹</button><h1 id="folderName">Files</h1><button class="themeBtn glyph"></button><button id="add" class="glyph" aria-label="Add files">＋</button></header>
+  <header class="bar"><button id="up" class="glyph" aria-label="Up one folder" hidden>‹</button><h1 id="folderName">Files</h1><button class="themeBtn glyph"></button><button id="toStorage">Storage</button><button id="add" class="glyph" aria-label="Add files">＋</button></header>
   <div id="scroll">
     <p id="install" class="note" hidden>Add this to your Home Screen before importing anything: tap Share, then Add to Home Screen. The Home Screen app keeps its own files, so anything added here in Safari will not show up there.</p>
     <input id="filter" type="search" placeholder="Search this folder" aria-label="Search this folder" autocomplete="off">
-    <div id="look" role="group" aria-label="Layout"><span class="seg"><button id="asList">List</button><button id="asGrid">Icons</button></span><button id="asPrev" class="chip">Previews</button></div>
+    <div id="look" role="group" aria-label="Layout"><span class="seg"><button id="asList">List</button><button id="asGrid">Icons</button></span><button id="sort" class="chip"></button><button id="asPrev" class="chip">Previews</button></div>
     <ul id="list"></ul>
     <p id="none" hidden>Nothing here matches that.</p>
     <section id="empty" hidden><h2>No files here yet</h2><p>Import an HTML file, or a ZIP that includes the game’s images and videos.</p><button id="emptyAdd" class="big">Add files</button></section>
@@ -166,6 +181,15 @@ small{display:block;color:var(--dim);font-size:13px}
 <section id="code" class="view" aria-label="Code">
   <header class="bar"><button id="codeBack" class="glyph" aria-label="Back">‹</button><h1 id="codeName"></h1><button id="codeFind">Find</button><button id="codeEdit" aria-pressed="false">Edit</button><button id="codeSave" disabled>Save</button><button id="codeView" class="glyph" aria-label="Open in viewer">▶︎</button></header>
   <div id="codeBox"></div>
+</section>
+<section id="storage" class="view" aria-label="Storage">
+  <header class="bar"><button id="storageBack" class="glyph" aria-label="Back">‹</button><h1>Storage</h1></header>
+  <div class="stScroll">
+    <p id="stTotal"></p><div id="stBar" aria-hidden="true"></div><ul id="stKinds"></ul><p id="stFree"></p>
+    <button id="stClear">Clear saved thumbnails</button>
+    <div id="stTopBox"><h2>Games and folders</h2><ul id="stTop" class="stList"></ul><h2>Largest files</h2><ul id="stFiles" class="stList"></ul></div>
+    <div id="stSavesBox"><h2>Saves</h2><ul id="stSaves" class="stList"></ul></div>
+  </div>
 </section>
 <section id="media" class="view" aria-label="Media">
   <header class="bar"><button id="mediaBack" class="glyph" aria-label="Back">‹</button><h1 id="mediaName"></h1><button class="themeBtn glyph"></button><button id="mediaShare">Export</button></header>

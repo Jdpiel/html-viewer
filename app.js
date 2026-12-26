@@ -49,7 +49,7 @@ const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path')
 const putNode = node => tx('nodes', 'readwrite', n => req(n.put(node)));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
-const VERSION = 5;
+const VERSION = 6;
 async function writeFile(parent, name, blob) {
   return tx(['nodes', 'blobs'], 'readwrite', async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
@@ -145,11 +145,39 @@ function setTheme(t) {
 }
 document.querySelectorAll('.themeBtn').forEach(b => { b.onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); });
 
+/* ---------- sizes and sorting ---------- */
+let sums = new Map(), allNodes = [];   // folder id -> {size, files, mtime, opened}
+async function measure() {
+  allNodes = await tx('nodes', 'readonly', n => req(n.getAll()));
+  const by = new Map(allNodes.map(n => [n.id, n])); sums = new Map();
+  const at = id => { let s = sums.get(id); if (!s) sums.set(id, s = { size: 0, files: 0, mtime: 0, opened: 0 }); return s; };
+  for (const n of allNodes) if (n.kind === 'file') {
+    for (let p = n.parent; p; p = p === 'root' ? null : by.get(p) && by.get(p).parent) {
+      const s = at(p); s.size += n.size; s.files++; s.mtime = Math.max(s.mtime, n.mtime); s.opened = Math.max(s.opened, n.opened || 0);
+    }
+  }
+}
+const info = n => n.kind === 'folder' ? { size: 0, files: 0, mtime: n.mtime, opened: 0, ...sums.get(n.id) } : { size: n.size, files: 1, mtime: n.mtime, opened: n.opened || 0 };
+const nameOnly = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+const SORTS = {
+  name: ['Name', 'A to Z, folders first', byName],
+  nameZ: ['Name', 'Z to A, folders first', (a, b) => (a.kind === b.kind ? nameOnly(b, a) : byName(a, b))],
+  big: ['Largest', 'Biggest files and folders first', (a, b) => info(b).size - info(a).size || nameOnly(a, b)],
+  small: ['Smallest', 'Smallest files and folders first', (a, b) => info(a).size - info(b).size || nameOnly(a, b)],
+  fresh: ['Newest', 'Most recently added or changed first', (a, b) => info(b).mtime - info(a).mtime || nameOnly(a, b)],
+  old: ['Oldest', 'Least recently added or changed first', (a, b) => info(a).mtime - info(b).mtime || nameOnly(a, b)],
+  opened: ['Last opened', 'Most recently opened page first', (a, b) => info(b).opened - info(a).opened || nameOnly(a, b)],
+  type: ['Type', 'Folders, then grouped by file type', (a, b) => (a.kind !== b.kind ? byName(a, b) : ext(a.name).localeCompare(ext(b.name)) || nameOnly(a, b))]
+};
+const order = () => (SORTS[look.sort] || SORTS.name)[2];
+const count = n => n.toLocaleString() + (n === 1 ? ' file' : ' files');
+
 /* ---------- library ---------- */
 let cwd = 'root', listing = [];
 const icon = n => n.kind === 'folder' ? ['DIR', 'dir'] : isHtml(n.name) ? ['HTML', 'html'] : mediaKind(n.name) ? [mediaKind(n.name) === 'image' ? 'IMG' : mediaKind(n.name) === 'video' ? 'VID' : 'AUD', 'media'] : [(ext(n.name) || 'FILE').slice(0, 4).toUpperCase(), 'other'];
 async function openFolder(id) {
-  cwd = id; listing = (await children(id)).sort(byName);
+  const kids = await children(id); await measure();
+  cwd = id; listing = kids.sort(order());
   $('#filter').value = '';
   if (id === 'root') { $('#folderName').textContent = 'Files'; $('#up').hidden = true; }
   else { const n = await getNode(id); $('#folderName').textContent = n.name; $('#up').hidden = false; $('#up').onclick = () => openFolder(n.parent); }
@@ -167,7 +195,7 @@ function draw() {
     b.className = 'row'; b.innerHTML = '<i></i><span><b></b><small></small></span>';
     b.firstChild.textContent = t; b.firstChild.className = c;
     b.querySelector('b').textContent = n.name;
-    b.querySelector('small').textContent = n.kind === 'folder' ? 'Folder' : size(n.size) + (look.grid ? '' : ' · ' + new Date(n.mtime).toLocaleDateString());
+    b.querySelector('small').textContent = n.kind === 'folder' ? size(info(n).size) + (look.grid ? '' : ' · ' + count(info(n).files)) : size(n.size) + (look.grid ? '' : ' · ' + new Date(n.mtime).toLocaleDateString());
     m.className = 'more'; m.textContent = '⋯'; m.setAttribute('aria-label', 'More for ' + n.name);
     b.onclick = () => openNode(n).catch(fail); m.onclick = () => nodeMenu(n).catch(fail);
     li.append(b, m); f.append(li);
@@ -180,14 +208,19 @@ function draw() {
 $('#filter').oninput = draw;
 
 /* ---------- list or icons, with or without previews ---------- */
-const look = { grid: false, previews: true };
+const look = { grid: false, previews: true, sort: 'name' };
 try { Object.assign(look, JSON.parse(localStorage.getItem('hv-look') || '{}')); } catch (e) {}
 function setLook(change) {
   Object.assign(look, change);
   try { localStorage.setItem('hv-look', JSON.stringify(look)); } catch (e) {}
   $('#asList').setAttribute('aria-pressed', !look.grid); $('#asGrid').setAttribute('aria-pressed', look.grid);
   $('#asPrev').setAttribute('aria-pressed', look.previews);
+  const s = SORTS[look.sort] || SORTS.name; $('#sort').textContent = s[0] + ' ▾'; $('#sort').setAttribute('aria-label', 'Sort by: ' + s[0]);
 }
+$('#sort').onclick = async () => {
+  const c = await sheet('Sort by', '', Object.entries(SORTS).map(([k, s]) => ({ label: s[0] + (k === look.sort ? ' ✓' : ''), note: s[1], value: k })));
+  if (!c) return; setLook({ sort: c }); listing.sort(order()); draw(); $('#scroll').scrollTop = 0;
+};
 $('#asList').onclick = () => { setLook({ grid: false }); draw(); };
 $('#asGrid').onclick = () => { setLook({ grid: true }); draw(); };
 $('#asPrev').onclick = () => { setLook({ previews: !look.previews }); draw(); };
@@ -302,7 +335,7 @@ async function openNode(n) {
 }
 async function nodeMenu(n) {
   const file = n.kind === 'file', html = file && isHtml(n.name);
-  const c = await sheet(n.name, file ? size(n.size) : 'Folder', [
+  const c = await sheet(n.name, file ? size(n.size) : `${size(info(n).size)} · ${count(info(n).files)}`, [
     ...(file ? [{ label: 'Export or share', value: 'share' }, { label: 'Replace with a new version', note: html ? 'Keeps your game saves' : '', value: 'replace' }] : []),
     ...(file && !html ? [{ label: 'Open as text', value: 'code' }] : []),
     ...(html ? [{ label: 'Game saves', note: 'Back up, restore or clear', value: 'saves' }] : []),
@@ -324,10 +357,10 @@ async function nodeMenu(n) {
   }
   if (c === 'move') await moveNode(n);
   if (c === 'del') {
-    if (!confirm(`Delete “${n.name}”${file ? '' : ' and everything in it'}? ${html || !file ? 'Its game saves are deleted too. ' : ''}This cannot be undone.`)) return;
-    await removeNode(n); await refreshTabs(false); toast('Deleted');
+    if (!await askDelete(n)) return;
   }
   await openFolder(cwd);
+  if (state.view === 'storage') await openStorage();
 }
 async function shareNode(n) {
   const blob = await getBlob(n.id);
@@ -344,11 +377,66 @@ async function moveNode(n) {
   await putNode({ ...n, parent: to, name: await freeName(to, n.name) });
   await refreshTabs(true);
 }
-async function removeNode(n) {
-  if (n.kind === 'folder') for (const c of await children(n.id)) await removeNode(c);
-  await tx(['nodes', 'blobs', 'kv'], 'readwrite', (a, b, k) => { a.delete(n.id); b.delete(n.id); k.delete(IDBKeyRange.bound([n.id], [n.id, []])); });
+const saveRange = (id, area) => IDBKeyRange.bound([id, area], [id, area, []]);
+async function hasSaves(id) {
+  const n = await tx('kv', 'readonly', k => Promise.all(['ls', 'ck'].map(a => req(k.count(saveRange(id, a))))));
+  if (n[0] + n[1]) return true;
+  return !!indexedDB.databases && (await indexedDB.databases()).some(d => d.name.startsWith('g:' + id + ':'));
+}
+async function filesIn(n) { return n.kind === 'file' ? [n] : (await Promise.all((await children(n.id)).map(filesIn))).flat(); }
+/* Deleting a game can leave its saves behind, ready for when the game is imported again. */
+async function askDelete(n) {
+  await measure();
+  const s = info(n), withSaves = [];
+  for (const f of await filesIn(n)) if (isHtml(f.name) && await hasSaves(f.id)) withSaves.push(f);
+  let keep = false;
+  if (withSaves.length) {
+    const c = await sheet(`Delete ${n.name}?`, `Frees ${size(s.size)}. This cannot be undone.`, [
+      { label: 'Delete, but keep the saves', note: 'Saves and cookies stay in the app. You can use them if you import the game again', value: 'keep' },
+      { label: 'Delete everything', note: 'Removes the saves and cookies too', danger: true, value: 'all' }]);
+    if (!c) return false; keep = c === 'keep';
+  } else if (!confirm(`Delete “${n.name}”${n.kind === 'file' ? '' : ' and everything in it'}? This frees ${size(s.size)} and cannot be undone.`)) return false;
+  toast('Deleting…', 0);
+  if (keep) for (const f of withSaves) {
+    dropFrame(f.id);
+    await tx('kv', 'readwrite', k => { k.delete(saveRange(f.id, 'ss')); });
+    await setMeta('kept:' + f.id, { id: f.id, name: f.name, folder: (await pathOf(f)).slice(0, -1).join(' / '), at: Date.now() });
+  }
+  await removeNode(n, new Set(keep ? withSaves.map(f => f.id) : []));
+  await refreshTabs(false); toast('Freed ' + size(s.size) + (keep ? '. Saves kept' : ''));
+  return true;
+}
+const keptSaves = async () => (await tx('meta', 'readonly', m => req(m.getAll(IDBKeyRange.bound('kept:', 'kept:\uffff'))))).sort((a, b) => b.at - a.at);
+const keptLabel = k => (k.folder ? k.folder + ' / ' : '') + k.name;
+/* Gives an imported file the identity of the deleted one, so all of its saves belong to it again. */
+async function adopt(node, k) {
+  dropFrame(node.id); stores.delete(node.id); stores.delete(k.id);
+  await tx(['nodes', 'blobs', 'kv', 'meta'], 'readwrite', async (n, b, kv, m) => {
+    const now = await req(n.get(node.id)), blob = await req(b.get(node.id));
+    n.delete(node.id); b.delete(node.id); kv.delete(IDBKeyRange.bound([node.id], [node.id, []]));
+    n.put({ ...now, id: k.id }); b.put(blob, k.id); m.delete('kept:' + k.id);
+  });
+  await dropGameDBs(node.id);
+  for (const t of state.tabs) if (t.id === node.id) t.id = k.id;
+  if (state.active === node.id) state.active = k.id;
+  await refreshTabs(false);
+}
+async function offerKept(added) {
+  for (const n of added) {
+    if (!isHtml(n.name)) continue;
+    const match = (await keptSaves()).filter(k => k.name.toLowerCase() === n.name.toLowerCase());
+    if (!match.length) continue;
+    const k = await sheet('Use the saves you kept?', `For ${n.name}, which you just imported.`, [
+      ...match.map(x => ({ label: 'Use saves from ' + keptLabel(x), note: 'Kept ' + new Date(x.at).toLocaleDateString(), value: x })), { label: 'Start fresh', note: 'The kept saves stay under Storage', value: null }]);
+    if (k) { await adopt(n, k); toast('Your saves are back'); }
+  }
+}
+async function removeNode(n, keep = new Set()) {
+  if (n.kind === 'folder') for (const c of await children(n.id)) await removeNode(c, keep);
+  dropFrame(n.id); const kept = keep.has(n.id);
+  await tx(['nodes', 'blobs', 'kv'], 'readwrite', (a, b, k) => { a.delete(n.id); b.delete(n.id); if (!kept) k.delete(IDBKeyRange.bound([n.id], [n.id, []])); });
   if (n.kind === 'file') await tx('meta', 'readwrite', m => { m.delete('thumb:' + n.id); });
-  if (n.kind === 'file' && isHtml(n.name)) { dropFrame(n.id); stores.delete(n.id); await dropGameDBs(n.id); }
+  if (n.kind === 'file' && isHtml(n.name)) { stores.delete(n.id); if (!kept) await dropGameDBs(n.id); }
 }
 async function dropGameDBs(id) {
   if (!indexedDB.databases) return;
@@ -390,7 +478,8 @@ async function importFiles(files) {
     const c = await sheet(clash.length === 1 ? `${clash[0].name} already exists` : `${clash.length} files already exist`, '', [{ label: 'Replace', note: 'Game saves are kept', value: 'r' }, { label: 'Keep both', value: 'k' }]);
     if (!c) return; keep = c === 'k';
   }
-  let done = 0;
+  let done = 0; const before = new Set(allNodes.map(n => n.id)), added = [];
+  const got = n => { dropFrame(n.id); if (!before.has(n.id)) added.push(n); step(); };
   const step = () => { if (++done % 20 === 0) toast(`Importing… ${done} files`, 0); };
   toast('Importing…', 0);
   try {
@@ -398,18 +487,20 @@ async function importFiles(files) {
       if (f.webkitRelativePath) {
         const parts = f.webkitRelativePath.split('/'), name = parts.pop();
         if (name === '.DS_Store') continue;
-        const n = await writeFile(await folderFor(parts), name, f); dropFrame(n.id); step();
+        got(await writeFile(await folderFor(parts), name, f));
       } else if (ext(f.name) === 'zip') {
-        await importZip(f, folderFor, step);
+        await importZip(f, folderFor, got);
       } else {
-        const n = await writeFile(target, keep ? await freeName(target, f.name) : f.name, f); dropFrame(n.id); step();
+        got(await writeFile(target, keep ? await freeName(target, f.name) : f.name, f));
       }
     }
     toast(done === 1 ? 'Added 1 file' : `Added ${done} files`);
   } catch (e) { fail(e); }
   await openFolder(cwd);
+  try { await offerKept(added); } catch (e) { fail(e); }
+  await openFolder(cwd);
 }
-async function importZip(file, folderFor, step) {
+async function importZip(file, folderFor, got) {
   const read = async (a, b) => new DataView(await file.slice(a, b).arrayBuffer());
   const tailAt = Math.max(0, file.size - 65557), tail = await read(tailAt, file.size);
   let e = tail.byteLength - 22;
@@ -436,7 +527,7 @@ async function importZip(file, folderFor, step) {
     else if (x.method !== 0) throw Error('This ZIP uses an unsupported format. Unzip it in the Files app first');
     if (blob.size !== x.usize) throw Error(x.parts.at(-1) + ' in the ZIP is damaged');
     const name = x.parts.at(-1), parts = [...wrap, ...x.parts.slice(0, -1)];
-    const n = await writeFile(await folderFor(parts), name, x.method === 0 ? new Blob([await blob.arrayBuffer()]) : blob); dropFrame(n.id); step();
+    got(await writeFile(await folderFor(parts), name, x.method === 0 ? new Blob([await blob.arrayBuffer()]) : blob));
   }
 }
 
@@ -492,12 +583,14 @@ window.HV = {
 async function savesMenu(n) {
   const s = await loadStore(n);
   const bytes = [...s.ls].reduce((a, [k, v]) => a + k.length + v.length, 0);
+  const kept = n.kept ? [] : await keptSaves();
   const c = await sheet('Saves for ' + n.name, `${s.ls.size + s.ck.size} stored items, ${size(bytes)}`, [
     { label: 'Back up saves to a file', run: () => {
       const data = new Blob([JSON.stringify({ app: 'html-viewer', file: n.name, date: new Date().toISOString(), ls: [...s.ls], ck: [...s.ck] })]);
       give(data, n.name.replace(/\.[^.]+$/, '') + ' saves.json').then(ok => ok && sheetDone && sheetDone()).catch(fail);
     } },
-    { label: 'Restore from a backup', run: () => { const p = pick(); sheetDone(); p.then(async ([f]) => {
+    ...(kept.length ? [{ label: 'Use saves kept from a deleted game', note: 'Replaces this game’s current saves', value: 'kept' }] : []),
+    ...(n.kept ? [] : [{ label: 'Restore from a backup', run: () => { const p = pick(); sheetDone(); p.then(async ([f]) => {
       if (!f) return;
       let d; try { d = JSON.parse(await f.text()); } catch (_) {}
       if (!d || d.app !== 'html-viewer') return toast('That is not a saves backup from this app.');
@@ -505,10 +598,18 @@ async function savesMenu(n) {
       for (const a of ['ls', 'ck']) for (const [k, v] of d[a]) { s[a].set(k, v); HV.put(n.id, a, k, v); }
       dropFrame(n.id); if (state.view === 'viewer' && state.active === n.id) await activate(n.id);
       toast('Saves restored');
-    }).catch(fail); } },
-    { label: 'Clear saves', danger: true, value: 'clear' }]);
+    }).catch(fail); } }]),
+    { label: n.kept ? 'Delete these saves' : 'Clear saves', danger: true, value: 'clear' }]);
+  if (c === 'kept') {
+    const k = await sheet('Kept saves', 'Choose the saves to use for ' + n.name, kept.map(x => ({ label: keptLabel(x), note: 'Kept ' + new Date(x.at).toLocaleDateString(), value: x })));
+    if (!k || !confirm(`Replace the current saves for ${n.name}?`)) return;
+    await adopt(n, k); toast('Your saves are back');
+    if (state.view === 'viewer') await activate(k.id); else await openFolder(cwd);
+    return;
+  }
   if (c === 'clear' && confirm('Delete all saves for this file? This cannot be undone.')) {
     dropFrame(n.id); await wipe(n.id); await dropGameDBs(n.id);
+    if (n.kept) { await flush(); stores.delete(n.id); await tx('meta', 'readwrite', m => { m.delete('kept:' + n.id); }); toast('Saves deleted'); return; }
     if (state.view === 'viewer' && state.active === n.id) await activate(n.id);
     toast('Saves cleared');
   }
@@ -525,6 +626,7 @@ const BIG = 15 * 1048576;   // a large game runs alone, because iOS closes apps 
 function dropFrame(id) { const f = frames.get(id); if (f) { f.remove(); frames.delete(id); } }
 async function openTab(n) {
   if (!state.tabs.some(t => t.id === n.id)) state.tabs.push(n);
+  const now = await getNode(n.id); if (now) await putNode({ ...now, opened: Date.now() });
   await activate(n.id);
 }
 async function activate(id) {
@@ -691,12 +793,57 @@ document.addEventListener('keydown', e => { if (state.view === 'media' && !e.tar
   box.addEventListener('touchend', end); box.addEventListener('touchcancel', end);
 }
 
+/* ---------- storage screen ---------- */
+const KINDS = [['HTML pages', 'g1', n => isHtml(n.name)], ['Pictures', 'g2', n => mediaKind(n.name) === 'image'], ['Videos', 'g3', n => mediaKind(n.name) === 'video'], ['Audio', 'g4', n => mediaKind(n.name) === 'audio'], ['Other files', 'g5', () => true]];
+const textSize = s => s.length * (/[^\x00-\xff]/.test(s) ? 2 : 1);
+async function openStorage() {
+  show('storage'); await measure();
+  const saves = new Map(); let thumbs = 0;
+  await tx('kv', 'readonly', k => new Promise((ok, no) => { const c = k.openCursor(); c.onerror = () => no(c.error); c.onsuccess = () => { const x = c.result; if (!x) return ok(); saves.set(x.key[0], (saves.get(x.key[0]) || 0) + textSize(x.key[2]) + textSize(x.value)); x.continue(); }; }));
+  await tx('meta', 'readonly', async m => { for (const t of await req(m.getAll(IDBKeyRange.bound('thumb:', 'thumb:\uffff')))) thumbs += t.b.size; });
+  const kept = await keptSaves(), est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : {};
+  const files = allNodes.filter(n => n.kind === 'file'), parts = KINDS.map(k => [k[0], k[1], 0]);
+  for (const n of files) parts[KINDS.findIndex(k => k[2](n))][2] += n.size;
+  parts.push(['Game saves and cookies', 'g6', [...saves.values()].reduce((a, b) => a + b, 0)], ['Saved thumbnails', 'g7', thumbs]);
+  const total = parts.reduce((a, p) => a + p[2], 0);
+  $('#stTotal').textContent = size(total);
+  $('#stFree').textContent = est.quota ? `iOS lets this app use up to about ${size(est.quota)}, if your iPhone has that much free.` : '';
+  const shown = parts.filter(p => p[2] > 0).sort((a, b) => b[2] - a[2]);
+  $('#stBar').replaceChildren(...shown.map(p => { const i = document.createElement('i'); i.className = p[1]; i.style.flexGrow = p[2]; return i; }));
+  $('#stKinds').replaceChildren(...shown.map(p => { const li = document.createElement('li'), i = document.createElement('i'), b = document.createElement('b'); i.className = p[1]; b.textContent = size(p[2]); li.append(i, p[0], b); return li; }));
+  $('#stClear').hidden = !thumbs;
+  const row = (n, note, bytes, max, tap) => {
+    const li = document.createElement('li'), b = document.createElement('button'); b.className = 'srow';
+    b.innerHTML = '<span><b></b><small></small></span><em></em><u><i></i></u>';
+    b.querySelector('b').textContent = n; b.querySelector('small').textContent = note; b.querySelector('em').textContent = size(bytes);
+    b.querySelector('u i').style.width = max ? Math.max(1, bytes / max * 100) + '%' : 0;
+    b.onclick = () => Promise.resolve(tap()).catch(fail); li.append(b); return li;
+  };
+  const top = allNodes.filter(n => n.parent === 'root').sort(SORTS.big[2]), max = top[0] ? info(top[0]).size : 0;
+  $('#stTop').replaceChildren(...top.map(n => row(n.name, n.kind === 'folder' ? count(info(n).files) : (ext(n.name) || 'file').toUpperCase() + ' file', info(n).size, max, async () => {
+    if (n.kind !== 'folder') return nodeMenu(n);
+    const c = await sheet(n.name, `${size(info(n).size)} · ${count(info(n).files)}`, [{ label: 'Open, largest first', value: 'open' }, { label: 'Delete', danger: true, value: 'del' }]);
+    if (c === 'open') { setLook({ sort: 'big' }); show('library'); await openFolder(n.id); }
+    if (c === 'del' && await askDelete(n)) { await openFolder(cwd === 'root' || await getNode(cwd) ? cwd : 'root'); await openStorage(); }
+  })));
+  const by = new Map(allNodes.map(n => [n.id, n])), where = n => { const p = []; for (let x = by.get(n.parent); x; x = by.get(x.parent)) p.unshift(x.name); return p.join(' / ') || 'Files'; };
+  const large = [...files].sort((a, b) => b.size - a.size).slice(0, 25);
+  $('#stFiles').replaceChildren(...large.map(n => row(n.name, where(n), n.size, large[0].size, () => nodeMenu(n))));
+  const sv = [...saves].filter(([id]) => by.has(id)).map(([id, b]) => [by.get(id), b]).concat(kept.map(k => [{ ...k, kept: true }, saves.get(k.id) || 0])).sort((a, b) => b[1] - a[1]);
+  $('#stSaves').replaceChildren(...sv.map(([n, b]) => row(n.name, n.kept ? 'Kept from a deleted game' + (n.folder ? ': ' + n.folder : '') : where(n), b, sv[0][1], async () => { await savesMenu(n); await flush(); if (state.view === 'storage') await openStorage(); })));
+  $('#stSavesBox').hidden = !sv.length; $('#stTopBox').hidden = !files.length;
+}
+$('#toStorage').onclick = () => openStorage().catch(fail);
+$('#storageBack').onclick = () => { show('library'); openFolder(cwd).catch(fail); };
+$('#stClear').onclick = async () => { try { await tx('meta', 'readwrite', m => { m.delete(IDBKeyRange.bound('thumb:', 'thumb:\uffff')); }); toast('Thumbnails cleared. They come back as you browse.'); await openStorage(); } catch (e) { fail(e); } };
+
 /* ---------- gestures: swipe back from the left edge, and pinch ---------- */
 function goBack() {
   if (sheetDone) return sheetDone(null);
   if (state.view === 'viewer') $('#toFiles').click();
   else if (state.view === 'code') $('#codeBack').click();
   else if (state.view === 'media') $('#mediaBack').click();
+  else if (state.view === 'storage') $('#storageBack').click();
   else if (!$('#up').hidden) $('#up').click();
 }
 const canGoBack = () => !!sheetDone || state.view !== 'library' || !$('#up').hidden;
@@ -850,6 +997,5 @@ $('#codeView').onclick = async () => { try { if (dirty) await saveCode(); const 
   await openFolder('root');
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent), app = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   $('#install').hidden = !(ios && !app);
-  const e = navigator.storage && navigator.storage.estimate && await navigator.storage.estimate();
-  if (e && e.quota) $('#space').textContent = `${size(e.usage)} used of about ${size(e.quota)} available to this app · Version ${VERSION}`;
+  $('#space').textContent = 'Version ' + VERSION;
 })().catch(fail);
