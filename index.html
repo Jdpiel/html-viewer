@@ -36,6 +36,14 @@ button:disabled{opacity:.35}
 .bar button{min-width:44px;height:44px;padding:0 9px;color:var(--acc);white-space:nowrap}
 .bar h1{flex:1;min-width:0;margin:0;font-size:17px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 6px}
 .glyph{font-size:22px}
+/* clickable folder path */
+#path{flex:none;display:flex;align-items:center;overflow-x:auto;scrollbar-width:none;border-bottom:1px solid var(--line);padding:0 6px;overscroll-behavior:contain}
+#path::-webkit-scrollbar{display:none}
+#path button{flex:none;max-width:200px;min-height:44px;padding:0 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;color:var(--acc)}
+#path [aria-current]{color:var(--ink);font-weight:600}
+#path i{flex:none;font-style:normal;color:var(--dim)}
+/* one spare pixel of page scroll lets iOS report a tap on the clock */
+html.tapTop{overflow-y:scroll}html.tapTop body{height:calc(100% + 1px);overflow:visible}
 /* library */
 #library .bar h1{font-size:22px;padding-left:10px}
 #scroll{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 12px calc(28px + env(safe-area-inset-bottom))}
@@ -147,6 +155,9 @@ small{display:block;color:var(--dim);font-size:13px}
 #sheetItems{margin:14px 0 10px;background:var(--card);border-radius:13px;overflow-y:auto}
 #sheetItems button,#sheetCancel{display:block;width:100%;min-height:52px;padding:11px 16px;text-align:left}
 #sheetItems button+button{border-top:1px solid var(--line)}
+.opt{display:flex;align-items:center;gap:14px;padding:11px 16px}.opt+.opt{border-top:1px solid var(--line)}
+.opt span{flex:1;min-width:0}.opt input{flex:none;width:26px;height:26px;margin:0;accent-color:var(--acc)}.opt input:is([switch]):not(:disabled){width:auto}.opt.off span{opacity:.55}
+#sheetItems .main{background:var(--acc);color:var(--on);font-weight:600;text-align:center}
 .sound{display:flex;align-items:center;gap:12px;padding:6px 16px 6px 0;border-bottom:1px solid var(--line)}
 #sheetItems .sound button{width:auto;min-width:96px;min-height:48px;color:var(--acc);font-weight:600}
 #sheetItems .sound+button{border-top:0}
@@ -154,7 +165,7 @@ small{display:block;color:var(--dim);font-size:13px}
 .sound output{min-width:52px;text-align:right;color:var(--dim);font-size:15px;font-variant-numeric:tabular-nums}
 #sheetCancel{flex:none;text-align:center;font-weight:600;color:var(--acc);background:var(--card);border-radius:13px}
 .danger{color:var(--red)}
-#toast{position:fixed;left:50%;top:calc(60px + env(safe-area-inset-top));transform:translateX(-50%);max-width:88%;width:max-content;background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px;font-size:15px;opacity:0;pointer-events:none;transition:opacity .15s;z-index:20;text-align:center}
+#toast{position:fixed;left:50%;top:calc(114px + env(safe-area-inset-top));transform:translateX(-50%);max-width:88%;width:max-content;background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px;font-size:15px;opacity:0;pointer-events:none;transition:opacity .15s;z-index:20;text-align:center}
 #toast.on{opacity:1}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -163,6 +174,7 @@ small{display:block;color:var(--dim);font-size:13px}
 <div id="topStrip"></div>
 <main id="library" class="view">
   <header class="bar"><button id="up" class="glyph" aria-label="Up one folder" hidden>‹</button><h1 id="folderName">Files</h1><button class="themeBtn glyph"></button><button id="toStorage">Storage</button><button id="add" class="glyph" aria-label="Add files">＋</button></header>
+  <nav id="path" aria-label="Folder path" hidden></nav>
   <div id="scroll">
     <p id="install" class="note" hidden>Add this to your Home Screen before importing anything: tap Share, then Add to Home Screen. The Home Screen app keeps its own files, so anything added here in Safari will not show up there.</p>
     <input id="filter" type="search" placeholder="Search this folder" aria-label="Search this folder" autocomplete="off">

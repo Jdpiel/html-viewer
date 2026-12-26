@@ -49,7 +49,7 @@ const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path')
 const putNode = node => tx('nodes', 'readwrite', n => req(n.put(node)));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
-const VERSION = 6;
+const VERSION = 9;
 async function writeFile(parent, name, blob) {
   return tx(['nodes', 'blobs'], 'readwrite', async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
@@ -99,7 +99,7 @@ function sheet(title, sub, items) {
     list.replaceChildren(...items.map(it => {
       if (it.el) return it.el;
       const b = document.createElement('button');
-      if (it.danger) b.className = 'danger';
+      if (it.danger) b.className = 'danger'; if (it.main) b.className = 'main';
       b.append(it.label);
       if (it.note) { const s = document.createElement('small'); s.textContent = it.note; b.append(s); }
       b.onclick = () => { if (it.run) it.run(); else sheetDone(it.value); };
@@ -135,7 +135,7 @@ async function give(blob, name) {
 /* ---------- views and theme ---------- */
 const state = { tabs: [], active: null, view: 'library' };
 const saveState = () => setMeta('state', { tabs: state.tabs.map(t => t.id), active: state.active, view: state.view === 'viewer' ? 'viewer' : 'library' }).catch(() => {});
-function show(view) { state.view = view; if (view !== 'library') stopInline(); document.body.dataset.view = view; if (view !== 'viewer') document.body.classList.remove('full'); }
+function show(view) { const was = state.view; state.view = view; if (view === 'library' && was !== view) requestAnimationFrame(backToSpot); if (view !== 'library') stopInline(); document.body.dataset.view = view; if (view !== 'viewer') document.body.classList.remove('full'); }
 function setTheme(t) {
   document.documentElement.dataset.theme = t;
   $('meta[name=theme-color]').content = t === 'dark' ? '#121614' : '#f3f5f1';
@@ -174,14 +174,31 @@ const count = n => n.toLocaleString() + (n === 1 ? ' file' : ' files');
 
 /* ---------- library ---------- */
 let cwd = 'root', listing = [];
+const spots = new Map();   // folder id -> how far down it was scrolled
+$('#scroll').addEventListener('scroll', () => { if (state.view === 'library' && !$('#filter').value) spots.set(cwd, $('#scroll').scrollTop); }, { passive: true });
+const backToSpot = () => { $('#scroll').scrollTop = spots.get(cwd) || 0; };
+function drawPath(trail) {
+  const nav = $('#path'); nav.hidden = !trail.length;
+  nav.replaceChildren(...[{ id: 'root', name: 'Files' }, ...trail].flatMap((n, i, all) => {
+    const b = document.createElement('button'), here = i === all.length - 1;
+    b.textContent = n.name;
+    if (here) b.setAttribute('aria-current', 'page');
+    b.onclick = () => (here ? toTop() : openFolder(n.id).catch(fail));
+    return i ? [Object.assign(document.createElement('i'), { textContent: '›' }), b] : [b];
+  }));
+  nav.scrollLeft = nav.scrollWidth;
+}
 const icon = n => n.kind === 'folder' ? ['DIR', 'dir'] : isHtml(n.name) ? ['HTML', 'html'] : mediaKind(n.name) ? [mediaKind(n.name) === 'image' ? 'IMG' : mediaKind(n.name) === 'video' ? 'VID' : 'AUD', 'media'] : [(ext(n.name) || 'FILE').slice(0, 4).toUpperCase(), 'other'];
 async function openFolder(id) {
   const kids = await children(id); await measure();
+  const from = cwd, trail = [];
+  if (id !== 'root') for (let n = await getNode(id); n; n = n.parent === 'root' ? null : await getNode(n.parent)) trail.unshift(n);
+  if (id !== from && trail.some(n => n.parent === from)) spots.delete(id); // going deeper starts at the top; going back returns to your place
   cwd = id; listing = kids.sort(order());
-  $('#filter').value = '';
+  $('#filter').value = ''; drawPath(trail);
   if (id === 'root') { $('#folderName').textContent = 'Files'; $('#up').hidden = true; }
   else { const n = await getNode(id); $('#folderName').textContent = n.name; $('#up').hidden = false; $('#up').onclick = () => openFolder(n.parent); }
-  draw();
+  draw(); backToSpot();
 }
 function draw() {
   const q = $('#filter').value.trim().toLowerCase();
@@ -336,12 +353,14 @@ async function openNode(n) {
 async function nodeMenu(n) {
   const file = n.kind === 'file', html = file && isHtml(n.name);
   const c = await sheet(n.name, file ? size(n.size) : `${size(info(n).size)} · ${count(info(n).files)}`, [
-    ...(file ? [{ label: 'Export or share', value: 'share' }, { label: 'Replace with a new version', note: html ? 'Keeps your game saves' : '', value: 'replace' }] : []),
+    ...(html || !file ? [{ label: html ? 'Export game' : 'Export folder', note: 'As a ZIP, with or without saves', value: 'export' }] : []),
+    ...(file ? [{ label: html ? 'Share just this file' : 'Export or share', value: 'share' }, { label: 'Replace with a new version', note: html ? 'Keeps your game saves' : '', value: 'replace' }] : []),
     ...(file && !html ? [{ label: 'Open as text', value: 'code' }] : []),
     ...(html ? [{ label: 'Game saves', note: 'Back up, restore or clear', value: 'saves' }] : []),
     { label: 'Rename', value: 'rename' }, { label: 'Move', value: 'move' },
     { label: 'Delete', danger: true, value: 'del' }]);
   if (c === 'share') { await shareNode(n); return; }
+  if (c === 'export') return exportGame(n);
   if (c === 'code') return openCode(n);
   if (c === 'saves') return savesMenu(n);
   if (c === 'replace') {
@@ -497,7 +516,7 @@ async function importFiles(files) {
     toast(done === 1 ? 'Added 1 file' : `Added ${done} files`);
   } catch (e) { fail(e); }
   await openFolder(cwd);
-  try { await offerKept(added); } catch (e) { fail(e); }
+  try { const done = await offerZipSaves(added); await offerKept(added.filter(n => !done.has(n.id))); } catch (e) { fail(e); }
   await openFolder(cwd);
 }
 async function importZip(file, folderFor, got) {
@@ -529,6 +548,142 @@ async function importZip(file, folderFor, got) {
     const name = x.parts.at(-1), parts = [...wrap, ...x.parts.slice(0, -1)];
     got(await writeFile(await folderFor(parts), name, x.method === 0 ? new Blob([await blob.arrayBuffer()]) : blob));
   }
+}
+
+/* ---------- exporting ---------- */
+const backupBlob = (n, s, path) => new Blob([JSON.stringify({ app: 'html-viewer', file: n.name, ...(path ? { path } : {}), date: new Date().toISOString(), ls: [...s.ls], ck: [...s.ck] })]);
+const safeName = t => t.replace(/[\/\\:*?"<>|\x00-\x1f]/g, '-').trim();
+
+/* SugarCube up to 2.36 unpacks saves with lz-string 1.3.3, which needs whole 16-bit units.
+   lz-string's current compressToBase64 can end on half a unit, which those games reject now and then. */
+function packSave(text) {
+  const c = LZString.compress(text); let bin = '';
+  for (let i = 0; i < c.length; i++) { const u = c.charCodeAt(i); bin += String.fromCharCode(u >> 8, u & 255); }
+  return btoa(bin);
+}
+
+/* Turns SugarCube's stored slots into the .save files its own "Load from Disk" button reads.
+   Up to 2.36 every slot sits in one "saves" item; from 2.37 each slot has an "info" and a "data" item. */
+function sugarSaves(ls) {
+  const read = v => { for (const f of [x => x, x => LZString.decompressFromUTF16(x)]) try { const o = JSON.parse(f(v)); if (o && typeof o === 'object') return o; } catch (e) {} return null; };
+  const out = [], put = (kind, i, save) => {
+    if (!save || !save.state || !save.id) return;
+    const label = kind === 'auto' ? 'autosave' + (i ? ' ' + (i + 1) : '') : 'slot ' + (i + 1), title = save.desc || save.title || '';
+    out.push({ name: safeName(label + (title ? ' - ' + String(title).slice(0, 50) : '')) + '.save', blob: new Blob([packSave(JSON.stringify(save))]), date: save.date });
+  };
+  for (const [k, v] of ls) {
+    const m = /\.save\.(slot|auto)\.info:(\d+)$/.exec(k);
+    if (m) {
+      const info = read(v), data = ls.has(k.replace('.info:', '.data:')) && read(ls.get(k.replace('.info:', '.data:')));
+      if (info && data) put(m[1], +m[2], { ...info, type: 3, ...data });
+    } else if (/\.saves$/.test(k)) {
+      const o = read(v);
+      if (o && Array.isArray(o.slots)) { put('auto', 0, o.autosave); o.slots.forEach((s, i) => put('slot', i, s)); }
+    }
+  }
+  return out;
+}
+
+const CRC = new Uint32Array(256).map((_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n; });
+/* files: [{path, blob, date}]. Contents are stored as they are: game media is already compressed. */
+async function makeZip(files, progress) {
+  const total = files.reduce((a, f) => a + f.blob.size + f.path.length * 6 + 100, 0);
+  if (total > 4e9 || files.length > 65000) throw Error('this is too big for one ZIP. Export its folders one at a time');
+  const parts = [], dir = []; let at = 0, read = 0;
+  for (const f of files) {
+    let c = -1;
+    for (let p = 0; p < f.blob.size; p += 4194304) {
+      const b = new Uint8Array(await f.blob.slice(p, p + 4194304).arrayBuffer());
+      for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8);
+      read += b.length; progress(read);
+    }
+    const name = new TextEncoder().encode(f.path), d = new Date(f.date || Date.now());
+    const h = new DataView(new ArrayBuffer(26));
+    h.setUint16(0, 20, true); h.setUint16(2, 0x800, true); h.setUint16(4, 0, true);
+    h.setUint16(6, d.getHours() << 11 | d.getMinutes() << 5 | d.getSeconds() >> 1, true);
+    h.setUint16(8, Math.max(0, d.getFullYear() - 1980) << 9 | d.getMonth() + 1 << 5 | d.getDate(), true);
+    h.setUint32(10, (c ^ -1) >>> 0, true); h.setUint32(14, f.blob.size, true); h.setUint32(18, f.blob.size, true); h.setUint16(22, name.length, true);
+    parts.push(new Uint8Array([80, 75, 3, 4]), h.buffer, name, f.blob);
+    const t = new DataView(new ArrayBuffer(14)); t.setUint32(10, at, true);
+    dir.push(new Uint8Array([80, 75, 1, 2, 20, 0]), h.buffer, t.buffer, name);
+    at += 30 + name.length + f.blob.size;
+  }
+  const size = dir.reduce((a, x) => a + x.byteLength, 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, size, true); e.setUint32(16, at, true);
+  return new Blob([...parts, ...dir, e.buffer], { type: 'application/zip' });
+}
+
+const SAVE_DIR = 'Exported saves', BACKUP = '.viewer-saves.json';
+async function walk(n, path) { return n.kind === 'file' ? [{ node: n, path }] : (await Promise.all((await children(n.id)).map(c => walk(c, path ? path + '/' + c.name : c.name)))).flat(); }
+function option(label, note, on, off) {
+  const l = document.createElement('label'), t = document.createElement('span'), s = document.createElement('small'), i = document.createElement('input');
+  l.className = 'opt' + (off ? ' off' : ''); i.type = 'checkbox'; i.setAttribute('switch', ''); i.checked = on && !off; i.disabled = !!off;
+  s.textContent = note; t.append(label, s); l.append(t, i); return { el: l, get on() { return i.checked; } };
+}
+async function exportGame(n) {
+  toast('Looking for saves…', 0);
+  await measure();
+  const html = n.kind === 'file', folder = html ? (n.parent === 'root' ? null : await getNode(n.parent)) : n;
+  const all = folder ? await walk(folder, '') : [{ node: n, path: n.name }];
+  const found = []; let nSaves = 0, ownDB = false;
+  const dbs = indexedDB.databases ? await indexedDB.databases() : [];
+  for (const f of all) {
+    if (!isHtml(f.node.name) || (html && f.node.id !== n.id)) continue;
+    if (dbs.some(d => d.name.startsWith('g:' + f.node.id + ':'))) ownDB = true;
+    const had = stores.has(f.node.id), s = await loadStore(f.node);
+    if (s.ls.size || s.ck.size) { const saves = sugarSaves(s.ls); nSaves += saves.length; found.push({ ...f, saves, backup: backupBlob(f.node, s, f.path) }); }
+    if (!had) stores.delete(f.node.id);
+  }
+  $('#toast').classList.remove('on');
+  const title = html ? n.name.replace(/\.[^.]+$/, '') : n.name;
+  const others = html && all.length > 1;
+  const oGame = option(html ? 'Game file' : 'All files in the folder', html ? size(n.size) : `${size(info(n).size)} · ${count(all.length)}`, true);
+  const oRest = others && option('Everything else in its folder', `${folder.name}: images, videos and other files, ${size(info(folder).size - n.size)}`, true);
+  const oSave = option('Saves the game can load (.save)', nSaves ? `${nSaves} SugarCube ${nSaves === 1 ? 'save' : 'saves'}. Works with the game’s own Load button, here or on a computer` : 'No SugarCube saves found', true, !nSaves);
+  const oJson = option('Viewer backup (.json)', found.length ? 'All saves, settings and cookies, for restoring in this app' : 'Nothing saved yet', true, !found.length);
+  const go = await sheet('Export ' + title, ownDB ? 'This game also keeps data in its own database, which can’t be exported here. Use the game’s own save-to-file button for that.' : 'Choose what goes in the ZIP.', [
+    { el: oGame.el }, ...(oRest ? [{ el: oRest.el }] : []), { el: oSave.el }, { el: oJson.el }, { label: 'Create ZIP', main: true, value: true }]);
+  if (!go) return;
+  const top = safeName(folder && (!html || (oRest && oRest.on)) ? folder.name : title), pick = [];
+  if (oGame.on || (oRest && oRest.on)) for (const f of all) { const it = html && f.node.id === n.id ? oGame.on : html ? oRest.on : oGame.on; if (it) pick.push({ path: `${top}/${f.path}`, blob: await getBlob(f.node.id), date: f.node.mtime }); }
+  const used = new Set(pick.map(p => p.path.toLowerCase()));
+  const add = (path, blob, date) => { let p = path; for (let i = 2; used.has(p.toLowerCase()); i++) p = path.replace(/(\.[^./]+)$/, ` ${i}$1`); used.add(p.toLowerCase()); pick.push({ path: p, blob, date }); };
+  for (const f of found) {
+    const base = safeName(f.path.replace(/\.[^.]+$/, '').replaceAll('/', ' - ')), dir = `${top}/${SAVE_DIR}/`;
+    if (oSave.on) for (const s of f.saves) add(`${dir}${found.length > 1 ? base + '/' : ''}${s.name}`, s.blob, s.date);
+    if (oJson.on) {
+      const path = dir + base + BACKUP, old = pick.find(p => p.path.toLowerCase() === path.toLowerCase());
+      if (old) { pick.splice(pick.indexOf(old), 1); used.delete(path.toLowerCase()); } // an earlier export's backup: the new one takes its name
+      add(path, f.backup);
+      if (old) add(dir + base + ' older backup.json', old.blob, old.date);
+    }
+  }
+  if (!pick.length) return toast('Nothing was selected to export.');
+  const total = pick.reduce((a, p) => a + p.blob.size, 0) || 1; let shown = -1;
+  toast('Preparing ZIP…', 0);
+  const zip = await makeZip(pick, r => { const p = Math.floor(r / total * 20) * 5; if (p !== shown) { shown = p; toast(`Preparing ZIP… ${p}%`, 0); } });
+  $('#toast').classList.remove('on');
+  const name = (oGame.on || (oRest && oRest.on) ? top : top + ' saves') + '.zip';
+  sheet(name + ' is ready', `${size(zip.size)} · ${count(pick.length)}` + (zip.size > 1e9 ? '. Large exports may fail if your iPhone is low on space.' : ''), [
+    { label: 'Save to Files or share', main: true, run: () => give(zip, name).then(ok => ok && sheetDone && sheetDone()).catch(fail) }]);
+}
+
+/* An imported ZIP that holds a viewer backup can put its saves straight back. */
+async function offerZipSaves(added) {
+  const done = new Set();
+  for (const b of added) {
+    if (!b.name.endsWith(BACKUP)) continue;
+    const dir = await getNode(b.parent); if (!dir || dir.name !== SAVE_DIR) continue;
+    let d; try { d = JSON.parse(await (await getBlob(b.id)).text()); } catch (e) { continue; }
+    if (!d || d.app !== 'html-viewer' || !d.path) continue;
+    let node = { id: dir.parent }; for (const p of d.path.split('/')) node = node && await childNamed(node.id, p);
+    if (!node || !added.some(a => a.id === node.id)) continue;
+    if (!await sheet('Restore the saves in this ZIP?', `For ${node.name}, backed up ${new Date(d.date).toLocaleString()}.`, [{ label: 'Restore saves', value: true }, { label: 'Not now', note: 'The backup stays in the “' + SAVE_DIR + '” folder', value: false }])) continue;
+    const s = await loadStore(node);
+    for (const a of ['ls', 'ck']) for (const [k, v] of d[a]) { s[a].set(k, v); HV.put(node.id, a, k, v); }
+    dropFrame(node.id); done.add(node.id); toast('Saves restored');
+  }
+  return done;
 }
 
 /* ---------- game storage ---------- */
@@ -586,7 +741,7 @@ async function savesMenu(n) {
   const kept = n.kept ? [] : await keptSaves();
   const c = await sheet('Saves for ' + n.name, `${s.ls.size + s.ck.size} stored items, ${size(bytes)}`, [
     { label: 'Back up saves to a file', run: () => {
-      const data = new Blob([JSON.stringify({ app: 'html-viewer', file: n.name, date: new Date().toISOString(), ls: [...s.ls], ck: [...s.ck] })]);
+      const data = backupBlob(n, s);
       give(data, n.name.replace(/\.[^.]+$/, '') + ' saves.json').then(ok => ok && sheetDone && sheetDone()).catch(fail);
     } },
     ...(kept.length ? [{ label: 'Use saves kept from a deleted game', note: 'Replaces this game’s current saves', value: 'kept' }] : []),
@@ -663,7 +818,7 @@ function drawTabs() {
   $('#tabs').replaceChildren(...state.tabs.map(t => {
     const d = document.createElement('div'), b = document.createElement('button'), x = document.createElement('button');
     d.className = 'tab' + (t.id === state.active ? ' on' : '');
-    b.textContent = t.name.replace(/\.x?html?$/i, ''); b.onclick = () => activate(t.id).catch(fail);
+    b.textContent = t.name.replace(/\.x?html?$/i, ''); b.onclick = () => (t.id === state.active && state.view === 'viewer' ? toTop() : activate(t.id).catch(fail));
     x.textContent = '×'; x.className = 'x'; x.setAttribute('aria-label', 'Close ' + t.name); x.onclick = () => closeTab(t.id).catch(fail);
     d.append(b, x); return d;
   }));
@@ -698,7 +853,8 @@ $('#viewMenu').onclick = async () => {
       { label: n.dark ? 'Turn off page darkening' : 'Darken this page', value: 'dark' },
       { label: n.fullVideo ? 'Play videos in the page' : 'Play videos full screen', note: n.fullVideo ? 'Now: full screen' : 'Now: in the page', value: 'video' },
       { label: 'Page size', note: Math.round((+frames.get(id)?.dataset.zoom || n.zoom || 1) * 100) + '%', value: 'zoom' },
-      { label: 'View or edit code', value: 'code' }, { label: 'Game saves', value: 'saves' }]);
+      { label: 'View or edit code', value: 'code' }, { label: 'Game saves', value: 'saves' }, { label: 'Export game', note: 'As a ZIP, with or without saves', value: 'export' }]);
+    if (c === 'export') await exportGame(n);
     if (c === 'reload') { dropFrame(id); await activate(id); }
     if (c === 'fresh') { dropFrame(id); const s = stores.get(id); for (const k of [...s.ss.keys()]) { s.ss.delete(k); HV.put(id, 'ss', k, null); } await activate(id); }
     if (c === 'dark') { n.dark = !n.dark; await putNode(n); stores.get(id).dark = n.dark; frames.get(id).contentWindow.__hvDark(n.dark); }
@@ -837,6 +993,40 @@ $('#toStorage').onclick = () => openStorage().catch(fail);
 $('#storageBack').onclick = () => { show('library'); openFolder(cwd).catch(fail); };
 $('#stClear').onclick = async () => { try { await tx('meta', 'readwrite', m => { m.delete(IDBKeyRange.bound('thumb:', 'thumb:\uffff')); }); toast('Thumbnails cleared. They come back as you browse.'); await openStorage(); } catch (e) { fail(e); } };
 
+/* ---------- tap the top to scroll up ---------- */
+let lastTouch = 0, lastFocus = 0;
+function toTop() {
+  const go = (el, quick) => el.scrollTo({ top: 0, behavior: quick || matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth' });
+  if (state.view === 'library') go($('#scroll'));
+  else if (state.view === 'storage') go($('.stScroll'));
+  else if (state.view === 'code' && ed) go(ed.view.scrollDOM, true);
+  else if (state.view === 'viewer') try {
+    const w = frames.get(state.active).contentWindow, d = w.document;
+    go(d.scrollingElement || d.documentElement);
+    for (const x of [.25, .5, .75]) for (let e = d.elementFromPoint(w.innerWidth * x, w.innerHeight / 2); e; e = e.parentElement) if (e.scrollTop > 0) go(e); // games that scroll a panel instead of the page
+  } catch (e) {}
+}
+document.addEventListener('click', e => {
+  if (sheetDone || e.target.closest('button,input,a,label')) return;
+  const v = e.target.closest('.view'), bar = v && v.querySelector('.bar');
+  if (v && e.clientY <= Math.max(14, bar.getBoundingClientRect().bottom)) toTop();
+});
+/* iOS never tells a web app about taps on the clock. It does scroll the page itself up, so the page
+   rests one pixel down: if it jumps to 0 with no finger on the screen, the clock was tapped. */
+if (navigator.standalone) {
+  document.documentElement.classList.add('tapTop');
+  const rest = () => { if (scrollY !== 1) scrollTo(0, 1); };
+  for (const t of ['focusin', 'focusout']) document.addEventListener(t, () => { lastFocus = Date.now(); });
+  if (window.visualViewport) visualViewport.addEventListener('resize', () => { lastFocus = Date.now(); });
+  addEventListener('scroll', () => {
+    if (scrollY > 0) return;
+    const now = Date.now();
+    if (!sheetDone && now - lastTouch > 600 && now - lastFocus > 1000) toTop();
+    setTimeout(rest, 350);
+  }, { passive: true });
+  rest(); addEventListener('pageshow', rest); addEventListener('resize', () => setTimeout(rest, 400));
+}
+
 /* ---------- gestures: swipe back from the left edge, and pinch ---------- */
 function goBack() {
   if (sheetDone) return sheetDone(null);
@@ -859,6 +1049,7 @@ function gestures(win, id) {
   let edge = null, pinch = null;
   const endEdge = () => { edge = null; hint.style.transform = ''; hint.classList.remove('go'); };
   const on = (n, f, passive = true) => win.addEventListener(n, f, { capture: true, passive });
+  for (const t of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) on(t, () => { lastTouch = Date.now(); });
   on('gesturestart', e => e.preventDefault(), false);
   on('touchstart', e => {
     const t = e.touches;
@@ -999,3 +1190,6 @@ $('#codeView').onclick = async () => { try { if (dirty) await saveCode(); const 
   $('#install').hidden = !(ios && !app);
   $('#space').textContent = 'Version ' + VERSION;
 })().catch(fail);
+
+/* lz-string 1.5.0, MIT License, (c) 2013 pieroxy. SugarCube packs its saves with it. */
+var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=",n="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$",e={};function t(r,o){if(!e[r]){e[r]={};for(var n=0;n<r.length;n++)e[r][r.charAt(n)]=n}return e[r][o]}var i={compressToBase64:function(r){if(null==r)return"";var n=i._compress(r,6,function(r){return o.charAt(r)});switch(n.length%4){default:case 0:return n;case 1:return n+"===";case 2:return n+"==";case 3:return n+"="}},decompressFromBase64:function(r){return null==r?"":""==r?null:i._decompress(r.length,32,function(n){return t(o,r.charAt(n))})},compressToUTF16:function(o){return null==o?"":i._compress(o,15,function(o){return r(o+32)})+" "},decompressFromUTF16:function(r){return null==r?"":""==r?null:i._decompress(r.length,16384,function(o){return r.charCodeAt(o)-32})},compressToUint8Array:function(r){for(var o=i.compress(r),n=new Uint8Array(2*o.length),e=0,t=o.length;e<t;e++){var s=o.charCodeAt(e);n[2*e]=s>>>8,n[2*e+1]=s%256}return n},decompressFromUint8Array:function(o){if(null==o)return i.decompress(o);for(var n=new Array(o.length/2),e=0,t=n.length;e<t;e++)n[e]=256*o[2*e]+o[2*e+1];var s=[];return n.forEach(function(o){s.push(r(o))}),i.decompress(s.join(""))},compressToEncodedURIComponent:function(r){return null==r?"":i._compress(r,6,function(r){return n.charAt(r)})},decompressFromEncodedURIComponent:function(r){return null==r?"":""==r?null:(r=r.replace(/ /g,"+"),i._decompress(r.length,32,function(o){return t(n,r.charAt(o))}))},compress:function(o){return i._compress(o,16,function(o){return r(o)})},_compress:function(r,o,n){if(null==r)return"";var e,t,i,s={},u={},a="",p="",c="",l=2,f=3,h=2,d=[],m=0,v=0;for(i=0;i<r.length;i+=1)if(a=r.charAt(i),Object.prototype.hasOwnProperty.call(s,a)||(s[a]=f++,u[a]=!0),p=c+a,Object.prototype.hasOwnProperty.call(s,p))c=p;else{if(Object.prototype.hasOwnProperty.call(u,c)){if(c.charCodeAt(0)<256){for(e=0;e<h;e++)m<<=1,v==o-1?(v=0,d.push(n(m)),m=0):v++;for(t=c.charCodeAt(0),e=0;e<8;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1}else{for(t=1,e=0;e<h;e++)m=m<<1|t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t=0;for(t=c.charCodeAt(0),e=0;e<16;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1}0==--l&&(l=Math.pow(2,h),h++),delete u[c]}else for(t=s[c],e=0;e<h;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1;0==--l&&(l=Math.pow(2,h),h++),s[p]=f++,c=String(a)}if(""!==c){if(Object.prototype.hasOwnProperty.call(u,c)){if(c.charCodeAt(0)<256){for(e=0;e<h;e++)m<<=1,v==o-1?(v=0,d.push(n(m)),m=0):v++;for(t=c.charCodeAt(0),e=0;e<8;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1}else{for(t=1,e=0;e<h;e++)m=m<<1|t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t=0;for(t=c.charCodeAt(0),e=0;e<16;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1}0==--l&&(l=Math.pow(2,h),h++),delete u[c]}else for(t=s[c],e=0;e<h;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1;0==--l&&(l=Math.pow(2,h),h++)}for(t=2,e=0;e<h;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1;for(;;){if(m<<=1,v==o-1){d.push(n(m));break}v++}return d.join("")},decompress:function(r){return null==r?"":""==r?null:i._decompress(r.length,32768,function(o){return r.charCodeAt(o)})},_decompress:function(o,n,e){var t,i,s,u,a,p,c,l=[],f=4,h=4,d=3,m="",v=[],g={val:e(0),position:n,index:1};for(t=0;t<3;t+=1)l[t]=t;for(s=0,a=Math.pow(2,2),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;switch(s){case 0:for(s=0,a=Math.pow(2,8),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;c=r(s);break;case 1:for(s=0,a=Math.pow(2,16),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;c=r(s);break;case 2:return""}for(l[3]=c,i=c,v.push(c);;){if(g.index>o)return"";for(s=0,a=Math.pow(2,d),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;switch(c=s){case 0:for(s=0,a=Math.pow(2,8),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;l[h++]=r(s),c=h-1,f--;break;case 1:for(s=0,a=Math.pow(2,16),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;l[h++]=r(s),c=h-1,f--;break;case 2:return v.join("")}if(0==f&&(f=Math.pow(2,d),d++),l[c])m=l[c];else{if(c!==h)return null;m=i+i.charAt(0)}v.push(m),l[h++]=i+m.charAt(0),i=m,0==--f&&(f=Math.pow(2,d),d++)}}};return i}();"function"==typeof define&&define.amd?define(function(){return LZString}):"undefined"!=typeof module&&null!=module?module.exports=LZString:"undefined"!=typeof angular&&null!=angular&&angular.module("LZString",[]).factory("LZString",function(){return LZString});

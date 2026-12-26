@@ -1,7 +1,7 @@
 /* HTML Viewer service worker.
    1. Keeps the app itself on the phone so it opens offline.
    2. Serves imported files at run/<fileId>/<path>, so a page can find its own images, videos and scripts. */
-const CACHE = 'html-viewer-v6';
+const CACHE = 'html-viewer-v9';
 const BASE = new URL('./', self.location).pathname;
 const RUN = BASE + 'run/';
 const SHELL = ['./', 'app.js', 'editor.js', 'manifest.webmanifest', 'icon.png'];
@@ -244,7 +244,7 @@ function shim() {
   if (host.gestures) {
     host.gestures(window, id);
     const s = document.createElement('style');
-    s.textContent = 'html{touch-action:pan-x pan-y}';
+    s.textContent = 'html{touch-action:pan-x pan-y;overscroll-behavior:contain}';
     document.documentElement.append(s);
   }
 
