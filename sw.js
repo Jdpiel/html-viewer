@@ -1,7 +1,7 @@
 /* HTML Viewer service worker.
    1. Keeps the app itself on the phone so it opens offline.
    2. Serves imported files at run/<fileId>/<path>, so a page can find its own images, videos and scripts. */
-const CACHE = 'html-viewer-v9';
+const CACHE = 'html-viewer-v10';
 const BASE = new URL('./', self.location).pathname;
 const RUN = BASE + 'run/';
 const SHELL = ['./', 'app.js', 'editor.js', 'manifest.webmanifest', 'icon.png'];

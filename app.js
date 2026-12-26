@@ -49,7 +49,7 @@ const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path')
 const putNode = node => tx('nodes', 'readwrite', n => req(n.put(node)));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
-const VERSION = 9;
+const VERSION = 10;
 async function writeFile(parent, name, blob) {
   return tx(['nodes', 'blobs'], 'readwrite', async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
@@ -823,8 +823,9 @@ function drawTabs() {
     d.append(b, x); return d;
   }));
   const on = $('#tabs .on'); if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  $('#back').hidden = !state.tabs.length;
-  $('#back').textContent = state.tabs.length === 1 ? '1 open tab' : state.tabs.length + ' open tabs';
+  const n = state.tabs.length;
+  $('#openCount').textContent = n; $('#back').classList.toggle('some', n > 0);
+  $('#back').setAttribute('aria-label', `HTML Viewer, ${n} open ${n === 1 ? 'tab' : 'tabs'}`);
 }
 async function closeTab(id) {
   const i = state.tabs.findIndex(t => t.id === id);
@@ -840,7 +841,15 @@ async function refreshTabs(reload) {
   drawTabs(); saveState();
 }
 $('#toFiles').onclick = () => { show('library'); saveState(); openFolder(cwd).catch(fail); };
-$('#back').onclick = () => activate(state.active || state.tabs[0].id).catch(fail);
+$('#back').onclick = () => {
+  if (!state.tabs.length) return toast('No pages are open yet. Tap an HTML file to open one.');
+  activate(state.active || state.tabs[0].id).catch(fail);
+};
+// First tap goes to the top of this folder; when already there, back to the top-level folder.
+$('#dockFiles').onclick = () => {
+  if ($('#scroll').scrollTop > 4) return toTop();
+  if (cwd !== 'root') { spots.delete('root'); openFolder('root').catch(fail); }
+};
 $('#hideBar').onclick = () => document.body.classList.add('full');
 $('#showBar').onclick = () => document.body.classList.remove('full');
 $('#viewMenu').onclick = async () => {
