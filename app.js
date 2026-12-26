@@ -1,0 +1,552 @@
+'use strict';
+const $ = s => document.querySelector(s);
+const BASE = new URL('./', location.href).pathname;
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const MIME = { html: 'text/html', htm: 'text/html', xhtml: 'application/xhtml+xml', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', json: 'application/json', txt: 'text/plain', md: 'text/plain', twee: 'text/plain', tw: 'text/plain', csv: 'text/plain', log: 'text/plain', xml: 'text/xml', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon', heic: 'image/heic', mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', wav: 'audio/wav', flac: 'audio/flac', woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf', wasm: 'application/wasm' };
+const ext = n => (n.match(/\.([^.]+)$/) || ['', ''])[1].toLowerCase();
+const mime = n => MIME[ext(n)] || 'application/octet-stream';
+const isHtml = n => /^(x?html?)$/.test(ext(n));
+const mediaKind = n => { const m = mime(n).split('/')[0]; return ['image', 'video', 'audio'].includes(m) ? m : ''; };
+const size = b => b < 1024 ? b + ' B' : b < 1048576 ? (b / 1024).toFixed(0) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : (b / 1073741824).toFixed(2) + ' GB';
+const byName = (a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) : a.kind === 'folder' ? -1 : 1);
+
+/* ---------- database ---------- */
+let dbp;
+function openDB() {
+  return dbp ||= new Promise((ok, no) => {
+    const r = indexedDB.open('html-viewer', 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      const n = d.createObjectStore('nodes', { keyPath: 'id' });
+      n.createIndex('path', ['parent', 'name'], { unique: true });
+      n.createIndex('parent', 'parent');
+      d.createObjectStore('blobs');
+      d.createObjectStore('kv');
+      d.createObjectStore('meta');
+    };
+    r.onsuccess = () => { const d = r.result; d.onclose = () => { dbp = null; }; d.onversionchange = () => { d.close(); dbp = null; }; ok(d); };
+    r.onerror = () => { dbp = null; no(r.error); };
+  });
+}
+const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+async function tx(stores, mode, fn, retry = true) {
+  try {
+    const t = (await openDB()).transaction(stores, mode);
+    const done = new Promise((ok, no) => { t.oncomplete = ok; t.onabort = () => no(t.error || new DOMException('Storage stopped', 'AbortError')); });
+    done.catch(() => {});
+    const out = await fn(...[].concat(stores).map(s => t.objectStore(s)));
+    await done;
+    return out;
+  } catch (e) {
+    if (retry && ['InvalidStateError', 'UnknownError'].includes(e.name)) { dbp = null; return tx(stores, mode, fn, false); }
+    throw e;
+  }
+}
+const getNode = id => tx('nodes', 'readonly', n => req(n.get(id)));
+const getBlob = id => tx('blobs', 'readonly', b => req(b.get(id)));
+const children = id => tx('nodes', 'readonly', n => req(n.index('parent').getAll(id)));
+const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path').get([p, name])));
+const putNode = node => tx('nodes', 'readwrite', n => req(n.put(node)));
+const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
+
+async function writeFile(parent, name, blob) {
+  return tx(['nodes', 'blobs'], 'readwrite', async (n, b) => {
+    const old = await req(n.index('path').get([parent, name]));
+    if (old && old.kind === 'folder') throw Error(`There is already a folder called ${name}`);
+    const node = { ...(old || { id: uid(), parent, name, kind: 'file' }), size: blob.size, type: mime(name), mtime: Date.now() };
+    n.put(node); b.put(blob, node.id);
+    return node;
+  });
+}
+async function ensureFolder(parent, name) {
+  return tx('nodes', 'readwrite', async n => {
+    const old = await req(n.index('path').get([parent, name]));
+    if (old) return old;
+    const node = { id: uid(), parent, name, kind: 'folder', mtime: Date.now() };
+    n.put(node); return node;
+  });
+}
+async function freeName(parent, name) {
+  const used = new Set((await children(parent)).map(n => n.name));
+  if (!used.has(name)) return name;
+  const m = name.match(/^(.*?)(\.[^.]*)?$/);
+  for (let i = 2; ; i++) { const t = `${m[1]} ${i}${m[2] || ''}`; if (!used.has(t)) return t; }
+}
+async function pathOf(node) {
+  const parts = [node.name];
+  while (node.parent !== 'root') { node = await getNode(node.parent); parts.unshift(node.name); }
+  return parts;
+}
+
+/* ---------- small UI pieces ---------- */
+let toastT;
+function toast(msg, ms = 3200) {
+  const t = $('#toast'); t.textContent = msg; t.classList.add('on');
+  clearTimeout(toastT); if (ms) toastT = setTimeout(() => t.classList.remove('on'), ms);
+}
+function fail(e) {
+  console.error(e);
+  toast(e && e.name === 'QuotaExceededError' ? 'Your iPhone has no room left for this. Free up some space and try again.' : 'That did not work: ' + (e && e.message || e), 6000);
+}
+let sheetDone = null;
+/* items: {label, note, value, danger}. An item with run() is called directly from the tap, which iOS needs for sharing. */
+function sheet(title, sub, items) {
+  if (sheetDone) sheetDone(null);
+  return new Promise(ok => {
+    const box = $('#sheet'), list = $('#sheetItems');
+    $('#sheetTitle').textContent = title; $('#sheetSub').textContent = sub || ''; $('#sheetSub').hidden = !sub;
+    list.replaceChildren(...items.map(it => {
+      const b = document.createElement('button');
+      if (it.danger) b.className = 'danger';
+      b.append(it.label);
+      if (it.note) { const s = document.createElement('small'); s.textContent = it.note; b.append(s); }
+      b.onclick = () => { if (it.run) it.run(); else sheetDone(it.value); };
+      return b;
+    }));
+    sheetDone = v => { sheetDone = null; box.classList.remove('on'); ok(v); };
+    box.classList.add('on');
+  });
+}
+$('#sheet').onclick = e => { if (e.target.id === 'sheet' || e.target.id === 'sheetCancel') sheetDone && sheetDone(null); };
+
+function pick({ multiple = false, folder = false } = {}) {
+  return new Promise(ok => {
+    const i = document.createElement('input');
+    i.type = 'file'; i.multiple = multiple; if (folder) i.webkitdirectory = true;
+    i.style.display = 'none'; document.body.append(i);
+    i.onchange = () => { ok([...i.files]); i.remove(); };
+    i.oncancel = () => { ok([]); i.remove(); };
+    i.click();
+  });
+}
+async function give(blob, name) {
+  const file = new File([blob], name, { type: mediaKind(name) ? mime(name) : 'application/octet-stream' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return true; }
+    catch (e) { if (e.name === 'AbortError') return false; }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name;
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  return true;
+}
+
+/* ---------- views and theme ---------- */
+const state = { tabs: [], active: null, view: 'library' };
+const saveState = () => setMeta('state', { tabs: state.tabs.map(t => t.id), active: state.active, view: state.view === 'viewer' ? 'viewer' : 'library' }).catch(() => {});
+function show(view) { state.view = view; document.body.dataset.view = view; if (view !== 'viewer') document.body.classList.remove('full'); }
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  $('meta[name=theme-color]').content = t === 'dark' ? '#121614' : '#f3f5f1';
+  document.querySelectorAll('.themeBtn').forEach(b => { b.textContent = t === 'dark' ? '☀' : '☾'; b.setAttribute('aria-label', t === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'); });
+  try { localStorage.setItem('hv-theme', t); } catch (e) {}
+}
+document.querySelectorAll('.themeBtn').forEach(b => { b.onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); });
+
+/* ---------- library ---------- */
+let cwd = 'root', listing = [];
+const icon = n => n.kind === 'folder' ? ['DIR', 'dir'] : isHtml(n.name) ? ['HTML', 'html'] : mediaKind(n.name) ? [mediaKind(n.name) === 'image' ? 'IMG' : mediaKind(n.name) === 'video' ? 'VID' : 'AUD', 'media'] : [(ext(n.name) || 'FILE').slice(0, 4).toUpperCase(), 'other'];
+async function openFolder(id) {
+  cwd = id; listing = (await children(id)).sort(byName);
+  $('#filter').value = '';
+  if (id === 'root') { $('#folderName').textContent = 'Files'; $('#up').hidden = true; }
+  else { const n = await getNode(id); $('#folderName').textContent = n.name; $('#up').hidden = false; $('#up').onclick = () => openFolder(n.parent); }
+  draw();
+}
+function draw() {
+  const q = $('#filter').value.trim().toLowerCase();
+  const rows = q ? listing.filter(n => n.name.toLowerCase().includes(q)) : listing;
+  const f = document.createDocumentFragment();
+  for (const n of rows) {
+    const li = document.createElement('li'), b = document.createElement('button'), m = document.createElement('button');
+    const [t, c] = icon(n);
+    b.className = 'row'; b.innerHTML = '<i></i><span><b></b><small></small></span>';
+    b.firstChild.textContent = t; b.firstChild.className = c;
+    b.querySelector('b').textContent = n.name;
+    b.querySelector('small').textContent = n.kind === 'folder' ? 'Folder' : size(n.size) + ' · ' + new Date(n.mtime).toLocaleDateString();
+    m.className = 'more'; m.textContent = '⋯'; m.setAttribute('aria-label', 'More for ' + n.name);
+    b.onclick = () => openNode(n).catch(fail); m.onclick = () => nodeMenu(n).catch(fail);
+    li.append(b, m); f.append(li);
+  }
+  $('#list').replaceChildren(f);
+  $('#empty').hidden = listing.length > 0;
+  $('#none').hidden = !(listing.length && !rows.length);
+}
+$('#filter').oninput = draw;
+async function openNode(n) {
+  if (n.kind === 'folder') return openFolder(n.id);
+  if (mediaKind(n.name)) return openMedia(n);
+  if (!isHtml(n.name)) return openCode(n);
+  const c = await sheet(n.name, size(n.size), [
+    { label: 'Open in viewer', note: 'Runs the page straight away without loading its code', value: 'view' },
+    { label: 'View or edit code', value: 'code' }]);
+  if (c === 'view') return openTab(n);
+  if (c === 'code') return openCode(n);
+}
+async function nodeMenu(n) {
+  const file = n.kind === 'file', html = file && isHtml(n.name);
+  const c = await sheet(n.name, file ? size(n.size) : 'Folder', [
+    ...(file ? [{ label: 'Export or share', value: 'share' }, { label: 'Replace with a new version', note: html ? 'Keeps your game saves' : '', value: 'replace' }] : []),
+    ...(file && !html ? [{ label: 'Open as text', value: 'code' }] : []),
+    ...(html ? [{ label: 'Game saves', note: 'Back up, restore or clear', value: 'saves' }] : []),
+    { label: 'Rename', value: 'rename' }, { label: 'Move', value: 'move' },
+    { label: 'Delete', danger: true, value: 'del' }]);
+  if (c === 'share') { await shareNode(n); return; }
+  if (c === 'code') return openCode(n);
+  if (c === 'saves') return savesMenu(n);
+  if (c === 'replace') {
+    const [f] = await pick(); if (!f) return;
+    await writeFile(n.parent, n.name, f); dropFrame(n.id); toast('Replaced ' + n.name);
+  }
+  if (c === 'rename') {
+    let name = prompt('New name', n.name); if (!name || name === n.name) return;
+    name = name.replaceAll('/', '-').trim();
+    if (await childNamed(n.parent, name)) return toast('That name is already used here.');
+    await putNode({ ...n, name, ...(file ? { type: mime(name) } : {}) });
+    await refreshTabs(true);
+  }
+  if (c === 'move') await moveNode(n);
+  if (c === 'del') {
+    if (!confirm(`Delete “${n.name}”${file ? '' : ' and everything in it'}? ${html || !file ? 'Its game saves are deleted too. ' : ''}This cannot be undone.`)) return;
+    await removeNode(n); await refreshTabs(false); toast('Deleted');
+  }
+  await openFolder(cwd);
+}
+async function shareNode(n) {
+  const blob = await getBlob(n.id);
+  sheet(n.name, size(n.size), [{ label: 'Save to Files or share', run: () => give(blob, n.name).then(ok => ok && sheetDone && sheetDone()) }]);
+}
+async function moveNode(n) {
+  const all = await tx('nodes', 'readonly', s => req(s.getAll()));
+  const kids = new Map(); all.forEach(x => { if (x.kind === 'folder') kids.set(x.parent, [...(kids.get(x.parent) || []), x]); });
+  const opts = n.parent === 'root' ? [] : [{ label: 'Files (top level)', value: 'root' }];
+  (function walk(p, pre) { for (const f of (kids.get(p) || []).sort(byName)) { if (f.id === n.id) continue; if (f.id !== n.parent) opts.push({ label: pre + f.name, value: f.id }); walk(f.id, pre + f.name + ' / '); } })('root', '');
+  if (!opts.length) return toast('Make another folder first.');
+  const to = await sheet('Move ' + n.name, 'Keep a game’s HTML file next to its image and video folders.', opts);
+  if (!to) return;
+  await putNode({ ...n, parent: to, name: await freeName(to, n.name) });
+  await refreshTabs(true);
+}
+async function removeNode(n) {
+  if (n.kind === 'folder') for (const c of await children(n.id)) await removeNode(c);
+  await tx(['nodes', 'blobs', 'kv'], 'readwrite', (a, b, k) => { a.delete(n.id); b.delete(n.id); k.delete(IDBKeyRange.bound([n.id], [n.id, []])); });
+  if (n.kind === 'file' && isHtml(n.name)) { dropFrame(n.id); stores.delete(n.id); await dropGameDBs(n.id); }
+}
+async function dropGameDBs(id) {
+  if (!indexedDB.databases) return;
+  for (const d of await indexedDB.databases()) if (d.name.startsWith('g:' + id + ':')) indexedDB.deleteDatabase(d.name);
+}
+
+/* ---------- importing ---------- */
+$('#add').onclick = async () => {
+  const c = await sheet('Add to ' + $('#folderName').textContent, '', [
+    { label: 'Import files or a ZIP', note: 'ZIPs are unpacked with their folders', run: () => { const p = pick({ multiple: true }); sheetDone(); p.then(f => importFiles(f)).catch(fail); } },
+    ...('webkitdirectory' in HTMLInputElement.prototype ? [{ label: 'Import a folder', note: 'Needs iOS 18.4 or later. Otherwise use a ZIP', run: () => { const p = pick({ folder: true }); sheetDone(); p.then(f => importFiles(f)).catch(fail); } }] : []),
+    { label: 'New folder', value: 'folder' }, { label: 'New HTML file', value: 'html' }]);
+  try {
+    if (c === 'folder') { const name = prompt('Folder name'); if (name && name.trim()) { await ensureFolder(cwd, await freeName(cwd, name.trim().replaceAll('/', '-'))); await openFolder(cwd); } }
+    if (c === 'html') {
+      let name = prompt('File name', 'page.html'); if (!name) return;
+      name = name.trim().replaceAll('/', '-'); if (!isHtml(name)) name += '.html';
+      const n = await writeFile(cwd, await freeName(cwd, name), new Blob(['<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n  <title>New page</title>\n</head>\n<body>\n\n</body>\n</html>\n']));
+      await openFolder(cwd); await openCode(n, true);
+    }
+  } catch (e) { fail(e); }
+};
+$('#emptyAdd').onclick = () => $('#add').click();
+
+async function importFiles(files) {
+  if (!files.length) return;
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  const target = cwd, cache = new Map();
+  const folderFor = async parts => {
+    let id = target, key = '';
+    for (const p of parts) { key += '/' + p; if (!cache.has(key)) { const f = await ensureFolder(id, p); if (f.kind !== 'folder') throw Error(`“${p}” is a file, not a folder`); cache.set(key, f.id); } id = cache.get(key); }
+    return id;
+  };
+  const loose = files.filter(f => !f.webkitRelativePath && ext(f.name) !== 'zip');
+  const here = new Set((await children(target)).map(n => n.name));
+  const clash = loose.filter(f => here.has(f.name));
+  let keep = false;
+  if (clash.length) {
+    const c = await sheet(clash.length === 1 ? `${clash[0].name} already exists` : `${clash.length} files already exist`, '', [{ label: 'Replace', note: 'Game saves are kept', value: 'r' }, { label: 'Keep both', value: 'k' }]);
+    if (!c) return; keep = c === 'k';
+  }
+  let done = 0;
+  const step = () => { if (++done % 20 === 0) toast(`Importing… ${done} files`, 0); };
+  toast('Importing…', 0);
+  try {
+    for (const f of files) {
+      if (f.webkitRelativePath) {
+        const parts = f.webkitRelativePath.split('/'), name = parts.pop();
+        if (name === '.DS_Store') continue;
+        const n = await writeFile(await folderFor(parts), name, f); dropFrame(n.id); step();
+      } else if (ext(f.name) === 'zip') {
+        await importZip(f, folderFor, step);
+      } else {
+        const n = await writeFile(target, keep ? await freeName(target, f.name) : f.name, f); dropFrame(n.id); step();
+      }
+    }
+    toast(done === 1 ? 'Added 1 file' : `Added ${done} files`);
+  } catch (e) { fail(e); }
+  await openFolder(cwd);
+}
+async function importZip(file, folderFor, step) {
+  const read = async (a, b) => new DataView(await file.slice(a, b).arrayBuffer());
+  const tailAt = Math.max(0, file.size - 65557), tail = await read(tailAt, file.size);
+  let e = tail.byteLength - 22;
+  while (e >= 0 && tail.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw Error(file.name + ' is not a readable ZIP');
+  const count = tail.getUint16(e + 10, true), dirSize = tail.getUint32(e + 12, true), dirAt = tail.getUint32(e + 16, true);
+  if (count === 0xffff || dirAt === 0xffffffff) throw Error('This ZIP is too large. Unzip it in the Files app and import the folder');
+  const dir = await read(dirAt, dirAt + dirSize), items = [];
+  for (let p = 0, i = 0; i < count; i++) {
+    const flags = dir.getUint16(p + 8, true), nl = dir.getUint16(p + 28, true), xl = dir.getUint16(p + 30, true), cl = dir.getUint16(p + 32, true);
+    const nameBytes = new Uint8Array(dir.buffer, p + 46, nl);
+    let name; try { name = new TextDecoder('utf-8', { fatal: true }).decode(nameBytes); } catch (_) { name = new TextDecoder('latin1').decode(nameBytes); }
+    items.push({ flags, method: dir.getUint16(p + 10, true), csize: dir.getUint32(p + 20, true), usize: dir.getUint32(p + 24, true), at: dir.getUint32(p + 42, true), parts: name.replaceAll('\\', '/').split('/').filter(x => x && x !== '.' && x !== '..'), isDir: /[\\/]$/.test(name) });
+    p += 46 + nl + xl + cl;
+  }
+  const good = items.filter(x => !x.isDir && x.parts.length && x.parts[0] !== '__MACOSX' && x.parts.at(-1) !== '.DS_Store');
+  const tops = new Set(good.map(x => (x.parts.length > 1 ? x.parts[0] : '')));
+  const wrap = good.length > 1 && (tops.size > 1 || tops.has('')) ? [file.name.replace(/\.zip$/i, '')] : [];
+  for (const x of good) {
+    if (x.flags & 1) throw Error('This ZIP has a password. Unzip it in the Files app first');
+    const h = await read(x.at, x.at + 30), s = x.at + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+    let blob = file.slice(s, s + x.csize);
+    if (x.method === 8) blob = await new Response(blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+    else if (x.method !== 0) throw Error('This ZIP uses an unsupported format. Unzip it in the Files app first');
+    if (blob.size !== x.usize) throw Error(x.parts.at(-1) + ' in the ZIP is damaged');
+    const name = x.parts.at(-1), parts = [...wrap, ...x.parts.slice(0, -1)];
+    const n = await writeFile(await folderFor(parts), name, x.method === 0 ? new Blob([await blob.arrayBuffer()]) : blob); dropFrame(n.id); step();
+  }
+}
+
+/* ---------- game storage ---------- */
+const stores = new Map();   // file id -> {ls, ss, ck, dark}
+async function loadStore(node) {
+  let s = stores.get(node.id);
+  if (!s) {
+    s = { ls: new Map(), ss: new Map(), ck: new Map() };
+    const range = IDBKeyRange.bound([node.id], [node.id, []]);
+    const [k, v] = await tx('kv', 'readonly', kv => Promise.all([req(kv.getAllKeys(range)), req(kv.getAll(range))]));
+    k.forEach((key, i) => s[key[1]].set(key[2], v[i]));
+    if (stores.has(node.id)) return stores.get(node.id);
+    stores.set(node.id, s);
+  }
+  s.dark = !!node.dark;
+  return s;
+}
+let pending = new Map(), queued = false, retries = 0;
+async function flush() {
+  queued = false;
+  const batch = pending; pending = new Map();
+  if (!batch.size) return;
+  try {
+    await tx('kv', 'readwrite', kv => { for (const { key, value } of batch.values()) value === null ? kv.delete(key) : kv.put(value, key); });
+    retries = 0;
+  } catch (e) {
+    for (const [k, v] of batch) if (!pending.has(k)) pending.set(k, v);
+    if (retries++ < 5) setTimeout(flush, 500 * retries);
+    if (retries === 2 || e.name === 'QuotaExceededError') toast('Your last save could not be stored on this iPhone. Save to a file to be safe.', 8000);
+  }
+}
+document.addEventListener('visibilitychange', () => { if (pending.size) flush(); });
+window.HV = {
+  attach: id => stores.get(id),
+  put(id, area, k, value) {
+    pending.set(JSON.stringify([id, area, k]), { key: [id, area, k], value });
+    if (!queued) { queued = true; queueMicrotask(flush); }
+  },
+  toast,
+  download(id, name, data) {
+    name = String(name).replace(/[\/\\:]/g, '-');
+    const blob = new Blob([data]);
+    sheet('Save ' + name, size(blob.size), [
+      { label: 'Save to Files or share', run: () => give(blob, name).then(ok => { if (ok && sheetDone) sheetDone(); }).catch(fail) },
+      { label: 'Keep a copy in this app', note: 'Goes in the Saves folder', run: async () => {
+        sheetDone();
+        try { const f = await ensureFolder('root', 'Saves'); const n = await freeName(f.id, name); await writeFile(f.id, n, blob); toast('Kept in Saves as ' + n); } catch (e) { fail(e); }
+      } }]);
+  }
+};
+async function savesMenu(n) {
+  const s = await loadStore(n);
+  const bytes = [...s.ls].reduce((a, [k, v]) => a + k.length + v.length, 0);
+  const c = await sheet('Saves for ' + n.name, `${s.ls.size + s.ck.size} stored items, ${size(bytes)}`, [
+    { label: 'Back up saves to a file', run: () => {
+      const data = new Blob([JSON.stringify({ app: 'html-viewer', file: n.name, date: new Date().toISOString(), ls: [...s.ls], ck: [...s.ck] })]);
+      give(data, n.name.replace(/\.[^.]+$/, '') + ' saves.json').then(ok => ok && sheetDone && sheetDone()).catch(fail);
+    } },
+    { label: 'Restore from a backup', run: () => { const p = pick(); sheetDone(); p.then(async ([f]) => {
+      if (!f) return;
+      let d; try { d = JSON.parse(await f.text()); } catch (_) {}
+      if (!d || d.app !== 'html-viewer') return toast('That is not a saves backup from this app.');
+      await wipe(n.id);
+      for (const a of ['ls', 'ck']) for (const [k, v] of d[a]) { s[a].set(k, v); HV.put(n.id, a, k, v); }
+      dropFrame(n.id); if (state.view === 'viewer' && state.active === n.id) await activate(n.id);
+      toast('Saves restored');
+    }).catch(fail); } },
+    { label: 'Clear saves', danger: true, value: 'clear' }]);
+  if (c === 'clear' && confirm('Delete all saves for this file? This cannot be undone.')) {
+    dropFrame(n.id); await wipe(n.id); await dropGameDBs(n.id);
+    if (state.view === 'viewer' && state.active === n.id) await activate(n.id);
+    toast('Saves cleared');
+  }
+}
+async function wipe(id) {
+  const s = stores.get(id);
+  for (const a of ['ls', 'ss', 'ck']) for (const k of [...s[a].keys()]) { s[a].delete(k); HV.put(id, a, k, null); }
+}
+
+/* ---------- viewer and tabs ---------- */
+const frames = new Map();   // file id -> iframe, oldest first
+const KEEP = 3;             // pages kept running; older ones reopen where they left off
+function dropFrame(id) { const f = frames.get(id); if (f) { f.remove(); frames.delete(id); } }
+async function openTab(n) {
+  if (!state.tabs.some(t => t.id === n.id)) state.tabs.push(n);
+  await activate(n.id);
+}
+async function activate(id) {
+  const n = await getNode(id);
+  if (!n) { state.tabs = state.tabs.filter(t => t.id !== id); drawTabs(); return; }
+  state.active = id; show('viewer'); drawTabs(); saveState();
+  await loadStore(n);
+  let f = frames.get(id);
+  if (!f) {
+    await navigator.serviceWorker.ready;
+    const src = BASE + 'run/' + id + '/' + (await pathOf(n)).map(encodeURIComponent).join('/');
+    if (state.active !== id || frames.has(id)) return;
+    f = document.createElement('iframe');
+    f.title = n.name; f.allow = 'fullscreen; autoplay; clipboard-write'; f.src = src;
+    $('#stage').append(f);
+  }
+  frames.delete(id); frames.set(id, f);
+  zoom(f, n.zoom || 1);
+  for (const [k, x] of frames) {
+    const on = k === id; x.classList.toggle('on', on);
+    if (!on) try { x.contentDocument.querySelectorAll('video,audio').forEach(m => m.pause()); } catch (e) {}
+  }
+  while (frames.size > KEEP) dropFrame(frames.keys().next().value);
+}
+function zoom(f, z) { f.style.width = f.style.height = 100 / z + '%'; f.style.transform = z === 1 ? '' : `scale(${z})`; }
+function drawTabs() {
+  $('#tabs').replaceChildren(...state.tabs.map(t => {
+    const d = document.createElement('div'), b = document.createElement('button'), x = document.createElement('button');
+    d.className = 'tab' + (t.id === state.active ? ' on' : '');
+    b.textContent = t.name.replace(/\.x?html?$/i, ''); b.onclick = () => activate(t.id).catch(fail);
+    x.textContent = '×'; x.className = 'x'; x.setAttribute('aria-label', 'Close ' + t.name); x.onclick = () => closeTab(t.id).catch(fail);
+    d.append(b, x); return d;
+  }));
+  const on = $('#tabs .on'); if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  $('#back').hidden = !state.tabs.length;
+  $('#back').textContent = state.tabs.length === 1 ? '1 open tab' : state.tabs.length + ' open tabs';
+}
+async function closeTab(id) {
+  const i = state.tabs.findIndex(t => t.id === id);
+  state.tabs.splice(i, 1); dropFrame(id);
+  const s = stores.get(id); if (s) for (const k of [...s.ss.keys()]) { s.ss.delete(k); HV.put(id, 'ss', k, null); }
+  if (state.active === id) { const next = state.tabs[i] || state.tabs[i - 1]; state.active = next ? next.id : null; if (next) return activate(next.id); show('library'); await openFolder(cwd); }
+  drawTabs(); saveState();
+}
+async function refreshTabs(reload) {
+  state.tabs = (await Promise.all(state.tabs.map(t => getNode(t.id)))).filter(Boolean);
+  if (!state.tabs.some(t => t.id === state.active)) state.active = state.tabs[0] ? state.tabs[0].id : null;
+  if (reload) for (const id of [...frames.keys()]) dropFrame(id); // paths may have changed
+  drawTabs(); saveState();
+}
+$('#toFiles').onclick = () => { show('library'); saveState(); openFolder(cwd).catch(fail); };
+$('#back').onclick = () => activate(state.active || state.tabs[0].id).catch(fail);
+$('#hideBar').onclick = () => document.body.classList.add('full');
+$('#showBar').onclick = () => document.body.classList.remove('full');
+$('#viewMenu').onclick = async () => {
+  try {
+    const id = state.active, n = await getNode(id); if (!n) return;
+    const c = await sheet(n.name, '', [
+      { label: 'Reload', note: 'Games using normal browser storage carry on where they were', value: 'reload' },
+      { label: 'Start again', note: 'Back to the title screen. Saves are kept', value: 'fresh' },
+      { label: n.dark ? 'Turn off page darkening' : 'Darken this page', value: 'dark' },
+      { label: 'Page size', note: Math.round((n.zoom || 1) * 100) + '%', value: 'zoom' },
+      { label: 'View or edit code', value: 'code' }, { label: 'Game saves', value: 'saves' }]);
+    if (c === 'reload') { dropFrame(id); await activate(id); }
+    if (c === 'fresh') { dropFrame(id); const s = stores.get(id); for (const k of [...s.ss.keys()]) { s.ss.delete(k); HV.put(id, 'ss', k, null); } await activate(id); }
+    if (c === 'dark') { n.dark = !n.dark; await putNode(n); stores.get(id).dark = n.dark; frames.get(id).contentWindow.__hvDark(n.dark); }
+    if (c === 'zoom') { const z = await sheet('Page size', 'Smaller sizes help with pages made for computers.', [.4, .5, .67, .8, 1, 1.25, 1.5].map(v => ({ label: v * 100 + '%', value: v }))); if (z) { n.zoom = z; await putNode(n); zoom(frames.get(id), z); } }
+    if (c === 'code') await openCode(n);
+    if (c === 'saves') await savesMenu(n);
+  } catch (e) { fail(e); }
+};
+
+/* ---------- media ---------- */
+let mediaURL = null, mediaList = [], mediaAt = 0;
+async function openMedia(n) {
+  mediaList = listing.filter(x => x.kind === 'file' && mediaKind(x.name));
+  mediaAt = mediaList.findIndex(x => x.id === n.id); show('media'); await showMedia();
+}
+async function showMedia() {
+  const at = mediaAt, n = mediaList[at], blob = await getBlob(n.id);
+  if (at !== mediaAt) return;
+  if (mediaURL) URL.revokeObjectURL(mediaURL);
+  mediaURL = URL.createObjectURL(blob.type === n.type ? blob : new Blob([blob], { type: n.type }));
+  const k = mediaKind(n.name), el = document.createElement(k === 'image' ? 'img' : k);
+  if (k !== 'image') { el.controls = true; el.playsInline = true; el.loop = k === 'video'; el.preload = 'metadata'; } else el.alt = n.name;
+  el.onerror = () => { $('#mediaBox').replaceChildren(Object.assign(document.createElement('p'), { textContent: 'This iPhone cannot show this file type.' })); };
+  el.src = mediaURL;
+  $('#mediaBox').replaceChildren(el);
+  $('#mediaName').textContent = n.name; $('#mediaCount').textContent = `${at + 1} of ${mediaList.length}`;
+  $('#prev').disabled = at === 0; $('#next').disabled = at === mediaList.length - 1;
+}
+$('#prev').onclick = () => { mediaAt--; showMedia().catch(fail); };
+$('#next').onclick = () => { mediaAt++; showMedia().catch(fail); };
+$('#mediaBack').onclick = () => { $('#mediaBox').replaceChildren(); if (mediaURL) URL.revokeObjectURL(mediaURL); mediaURL = null; show('library'); };
+$('#mediaShare').onclick = () => shareNode(mediaList[mediaAt]).catch(fail);
+
+/* ---------- code ---------- */
+let ed = null, edNode = null, edFrom = 'library', dirty = false, editorJS = null, edLocked = false;
+const loadEditor = () => editorJS ||= new Promise((ok, no) => { const s = document.createElement('script'); s.src = 'editor.js'; s.onload = ok; s.onerror = () => { editorJS = null; no(Error('The editor could not load')); }; document.head.append(s); });
+async function openCode(n, edit = false) {
+  if (n.size > 60 * 1048576 && !confirm(`This file is ${size(n.size)}. Opening its code may run the app out of memory. Open anyway?`)) return;
+  toast('Opening code…', 0);
+  const [blob] = await Promise.all([getBlob(n.id), loadEditor()]);
+  const buf = await blob.arrayBuffer();
+  let text; edLocked = false;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (_) { text = new TextDecoder('windows-1252').decode(buf); edLocked = true; }
+  edFrom = state.view === 'viewer' ? 'viewer' : 'library'; edNode = n;
+  show('code');
+  $('#codeName').textContent = n.name;
+  if (ed) ed.destroy();
+  ed = HVEditor.create($('#codeBox'), { text, lang: ext(n.name), highlight: blob.size < 3 * 1048576, onChange: () => setDirty(true) });
+  setDirty(false); setEditing(edit && !edLocked);
+  $('#codeView').hidden = !isHtml(n.name);
+  if (edLocked) toast('Read only: this file is not plain UTF-8 text.', 5000); else $('#toast').classList.remove('on');
+}
+function setDirty(d) { dirty = d; $('#codeSave').disabled = !d; }
+function setEditing(on) { ed.setEditable(on); $('#codeEdit').textContent = on ? 'Done' : 'Edit'; $('#codeEdit').setAttribute('aria-pressed', on); $('#codeEdit').disabled = edLocked; }
+$('#codeEdit').onclick = () => setEditing($('#codeEdit').getAttribute('aria-pressed') !== 'true');
+$('#codeFind').onclick = () => ed.find();
+async function saveCode() {
+  await writeFile(edNode.parent, edNode.name, new Blob([ed.getText()]));
+  dropFrame(edNode.id); setDirty(false); toast('Saved');
+}
+$('#codeSave').onclick = () => saveCode().catch(fail);
+const closeEditor = () => { if (ed) ed.destroy(); ed = null; setDirty(false); };
+$('#codeBack').onclick = async () => {
+  if (dirty && !confirm('Leave without saving your changes?')) return;
+  closeEditor(); if (edFrom === 'viewer') activate(edNode.id).catch(fail); else { show('library'); openFolder(cwd).catch(fail); }
+};
+$('#codeView').onclick = async () => { try { if (dirty) await saveCode(); const n = edNode; closeEditor(); await openTab(n); } catch (e) { fail(e); } };
+
+/* ---------- start ---------- */
+(async () => {
+  setTheme(document.documentElement.dataset.theme || 'light');
+  if (!('serviceWorker' in navigator)) return toast('Open this page in Safari over https, not in a private tab.', 0);
+  navigator.serviceWorker.register('sw.js').catch(fail);
+  const s = await tx('meta', 'readonly', m => req(m.get('state')));
+  if (s) { state.tabs = (await Promise.all(s.tabs.map(getNode))).filter(Boolean); state.active = s.active; }
+  drawTabs();
+  if (s && s.view === 'viewer' && state.tabs.some(t => t.id === s.active)) await activate(s.active);
+  await openFolder('root');
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent), app = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  $('#install').hidden = !(ios && !app);
+  const e = navigator.storage && navigator.storage.estimate && await navigator.storage.estimate();
+  if (e && e.quota) $('#space').textContent = `${size(e.usage)} used of about ${size(e.quota)} available to this app`;
+})().catch(fail);
