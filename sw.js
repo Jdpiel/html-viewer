@@ -1,7 +1,7 @@
 /* HTML Viewer service worker.
    1. Keeps the app itself on the phone so it opens offline.
    2. Serves imported files at run/<fileId>/<path>, so a page can find its own images, videos and scripts. */
-const CACHE = 'html-viewer-v12';
+const CACHE = 'html-viewer-v13';
 const BASE = new URL('./', self.location).pathname;
 const RUN = BASE + 'run/';
 const SHELL = ['./', 'app.js', 'editor.js', 'manifest.webmanifest', 'icon.png'];
@@ -271,10 +271,24 @@ function shim() {
   const wake = () => { if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); };
   function media(el) {
     let i = info.get(el);
-    if (!i) { i = { muted: nMuted.get.call(el), vol: volOK ? nVol.get.call(el) : 1, gain: null }; info.set(el, i); refs.add(new WeakRef(el)); }
+    if (!i) { i = { muted: nMuted.get.call(el), vol: volOK ? nVol.get.call(el) : 1, gain: null, loop: null }; info.set(el, i); refs.add(new WeakRef(el)); fixLoop(el, i); }
     level() !== 1 && apply(el, i);
     return i;
   }
+  // Safari's own looping freezes WebM after the second play. For those the viewer does the looping,
+  // while the page still sees its "loop" setting unchanged and gets no "ended" event.
+  const nLoop = Object.getOwnPropertyDescriptor(M, 'loop');
+  const webm = el => { const s = el.currentSrc || el.src || ''; return /\.webm([?#]|$)/i.test(s) || /^data:video\/webm/i.test(s) || /^video\/webm/i.test((blobs.get(s) || {}).type || ''); };
+  function fixLoop(el, i) {
+    const take = () => { if (i.loop === null && nLoop.get.call(el) && webm(el)) { i.loop = true; nLoop.set.call(el, false); } };
+    for (const t of ['loadedmetadata', 'playing', 'timeupdate']) el.addEventListener(t, take);
+    el.addEventListener('emptied', () => { if (i.loop !== null) { nLoop.set.call(el, i.loop); i.loop = null; } }); // a new source starts afresh
+    el.addEventListener('ended', e => { if (i.loop) { e.stopImmediatePropagation(); host.restart(el); } }, true);
+    host.guardLoop(el, () => el.loop);
+  }
+  Object.defineProperty(M, 'loop', { configurable: true, enumerable: true,
+    get() { const i = info.get(this); return i && i.loop !== null ? i.loop : nLoop.get.call(this); },
+    set(v) { const i = info.get(this); if (i && i.loop !== null) i.loop = !!v; else nLoop.set.call(this, v); } });
   const near = el => { const s = el.currentSrc || el.src; return !!s && (/^(blob|data):/.test(s) || s.startsWith(location.origin + '/')); };
   function apply(el, i) {
     const l = level(), m = i.muted || l === 0;

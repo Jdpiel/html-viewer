@@ -88,7 +88,7 @@ const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path')
 const putNode = node => nodeTx(['nodes'], n => req(n.put(node)), () => memPut(node));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
-const VERSION = 12;
+const VERSION = 13;
 async function writeFile(parent, name, blob) {
   return nodeTx(['nodes', 'blobs'], async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
@@ -381,7 +381,7 @@ function stopInline() { if (!playing) return; const p = playing; playing = null;
 async function playInline(box, n) {
   const same = playing && playing.box === box; stopInline(); if (same) return;
   const li = box.closest('li'), v = document.createElement('video');
-  v.playsInline = true; v.loop = true;
+  v.playsInline = true; loopVideo(v, n.type);
   playing = { box, li, v, url: '' };
   const raw = await getBlob(n.id);
   if (!playing || playing.v !== v) return;
@@ -773,7 +773,7 @@ window.HV = {
     pending.set(JSON.stringify([id, area, k]), { key: [id, area, k], value });
     if (!queued) { queued = true; queueMicrotask(flush); }
   },
-  toast,
+  toast, restart, guardLoop,
   gestures: (w, id) => gestures(w, id),
   download(id, name, data) {
     name = String(name).replace(/[\/\\:]/g, '-');
@@ -938,6 +938,35 @@ function soundRow(id) {
   draw(); row.append(b, r, o); return row;
 }
 
+/* Safari's own looping freezes many WebM videos after the second play, so those are restarted by hand. */
+function restart(v, reload) {
+  if (reload) v.load(); else v.currentTime = 0;
+  const p = v.play(); if (p) p.catch(() => {});
+}
+/* Safari doesn't always say that a video ended or got stuck. While a looping one plays, this checks that it
+   still moves; if it has frozen at its start or end it is restarted, and reloaded if that was not enough. */
+function guardLoop(v, wants) {
+  let timer = 0, last = -1, still = 0, tries = 0;
+  const stop = () => { clearInterval(timer); timer = 0; };
+  v.addEventListener('playing', () => {
+    if (timer) return; last = -1; still = 0;
+    timer = setInterval(() => {
+      if (!wants() || (v.paused && !v.ended)) return stop();
+      if (document.hidden) { still = 0; return; }
+      const t = v.currentTime;
+      if (t !== last && !v.ended) { if (last >= 0 && t > .15) tries = 0; last = t; still = 0; return; }
+      const edge = v.ended || t < .15 || (isFinite(v.duration) && v.duration - t < .4);
+      if (!edge || ++still < (v.ended ? 2 : 6)) return;
+      still = 0; last = -1; if (tries > 5) return stop(); // give up on a file that really cannot continue
+      restart(v, tries++ > 0);
+    }, 120);
+  });
+}
+function loopVideo(v, type) {
+  if (type === 'video/webm') v.addEventListener('ended', () => { if (v.isConnected) restart(v); }); else v.loop = true;
+  guardLoop(v, () => v.isConnected);
+}
+
 /* ---------- media ---------- */
 let mediaList = [], mediaAt = 0;
 let ed = null;
@@ -949,7 +978,7 @@ async function buildMedia(n) {
   const blob = await getBlob(n.id), k = mediaKind(n.name), el = document.createElement(k === 'image' ? 'img' : k);
   const url = URL.createObjectURL(blob.type === n.type ? blob : new Blob([blob], { type: n.type }));
   if (k === 'image') { el.alt = n.name; el.draggable = false; }
-  else { el.controls = true; el.playsInline = true; el.loop = k === 'video'; el.preload = 'metadata'; }
+  else { el.controls = true; el.playsInline = true; if (k === 'video') loopVideo(el, n.type); el.preload = 'metadata'; }
   el.onerror = () => el.replaceWith(Object.assign(document.createElement('p'), { textContent: 'This iPhone cannot show this file type.' }));
   el.src = url;
   return { el, url };
