@@ -49,6 +49,7 @@ const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path')
 const putNode = node => tx('nodes', 'readwrite', n => req(n.put(node)));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
+const VERSION = 2;
 async function writeFile(parent, name, blob) {
   return tx(['nodes', 'blobs'], 'readwrite', async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
@@ -133,7 +134,7 @@ async function give(blob, name) {
 /* ---------- views and theme ---------- */
 const state = { tabs: [], active: null, view: 'library' };
 const saveState = () => setMeta('state', { tabs: state.tabs.map(t => t.id), active: state.active, view: state.view === 'viewer' ? 'viewer' : 'library' }).catch(() => {});
-function show(view) { state.view = view; document.body.dataset.view = view; if (view !== 'viewer') document.body.classList.remove('full'); }
+function show(view) { state.view = view; if (view !== 'library') stopInline(); document.body.dataset.view = view; if (view !== 'viewer') document.body.classList.remove('full'); }
 function setTheme(t) {
   document.documentElement.dataset.theme = t;
   $('meta[name=theme-color]').content = t === 'dark' ? '#121614' : '#f3f5f1';
@@ -156,22 +157,137 @@ function draw() {
   const q = $('#filter').value.trim().toLowerCase();
   const rows = q ? listing.filter(n => n.name.toLowerCase().includes(q)) : listing;
   const f = document.createDocumentFragment();
+  resetPreviews();
+  $('#list').className = look.grid ? 'grid' : ''; $('#list').classList.toggle('pv', look.previews);
   for (const n of rows) {
     const li = document.createElement('li'), b = document.createElement('button'), m = document.createElement('button');
     const [t, c] = icon(n);
     b.className = 'row'; b.innerHTML = '<i></i><span><b></b><small></small></span>';
     b.firstChild.textContent = t; b.firstChild.className = c;
     b.querySelector('b').textContent = n.name;
-    b.querySelector('small').textContent = n.kind === 'folder' ? 'Folder' : size(n.size) + ' · ' + new Date(n.mtime).toLocaleDateString();
+    b.querySelector('small').textContent = n.kind === 'folder' ? 'Folder' : size(n.size) + (look.grid ? '' : ' · ' + new Date(n.mtime).toLocaleDateString());
     m.className = 'more'; m.textContent = '⋯'; m.setAttribute('aria-label', 'More for ' + n.name);
     b.onclick = () => openNode(n).catch(fail); m.onclick = () => nodeMenu(n).catch(fail);
     li.append(b, m); f.append(li);
+    if (look.previews && n.kind === 'file' && /image|video/.test(mediaKind(n.name))) watchPreview(b.firstChild, n);
   }
   $('#list').replaceChildren(f);
   $('#empty').hidden = listing.length > 0;
   $('#none').hidden = !(listing.length && !rows.length);
 }
 $('#filter').oninput = draw;
+
+/* ---------- list or icons, with or without previews ---------- */
+const look = { grid: false, previews: true };
+try { Object.assign(look, JSON.parse(localStorage.getItem('hv-look') || '{}')); } catch (e) {}
+function setLook(change) {
+  Object.assign(look, change);
+  try { localStorage.setItem('hv-look', JSON.stringify(look)); } catch (e) {}
+  $('#asList').setAttribute('aria-pressed', !look.grid); $('#asGrid').setAttribute('aria-pressed', look.grid);
+  $('#asPrev').setAttribute('aria-pressed', look.previews);
+}
+$('#asList').onclick = () => { setLook({ grid: false }); draw(); };
+$('#asGrid').onclick = () => { setLook({ grid: true }); draw(); };
+$('#asPrev').onclick = () => { setLook({ previews: !look.previews }); draw(); };
+
+/* Previews load only for rows on screen and are dropped again when they scroll away. */
+let seen = null, playing = null;
+const wants = new Map(), jobs = [], noThumb = new Set(); let busy = 0;
+function resetPreviews() {
+  stopInline(); if (seen) seen.disconnect();
+  for (const box of wants.keys()) clearPreview(box);
+  wants.clear(); jobs.length = 0;
+  seen = new IntersectionObserver(es => { for (const e of es) {
+    const w = wants.get(e.target); if (!w) continue;
+    w.on = e.isIntersecting;
+    if (w.on) { if (!w.url && !w.queued) { w.queued = true; jobs.push(e.target); nextJob(); } }
+    else { if (playing && playing.box === e.target) stopInline(); clearPreview(e.target); }
+  } }, { root: $('#scroll'), rootMargin: '250px' });
+}
+function watchPreview(box, n) {
+  wants.set(box, { n, on: false, url: null, queued: false });
+  if (mediaKind(n.name) === 'video') {
+    const p = document.createElement('button');
+    p.className = 'play'; p.textContent = '▶︎'; p.setAttribute('aria-label', 'Play ' + n.name + ' here');
+    p.onclick = e => { e.stopPropagation(); playInline(box, n).catch(fail); };
+    box.closest('li').append(p);
+  }
+  seen.observe(box);
+}
+function clearPreview(box) {
+  const w = wants.get(box); if (!w || !w.url) return;
+  const img = box.querySelector('img'); if (img) img.remove();
+  URL.revokeObjectURL(w.url); w.url = null; box.classList.remove('has');
+}
+async function nextJob() {
+  if (busy >= 2 || !jobs.length) return;
+  const box = jobs.shift(), w = wants.get(box);
+  if (!w) return nextJob();
+  w.queued = false;
+  if (!w.on) return nextJob();
+  busy++;
+  try {
+    const b = await previewBlob(w.n);
+    if (b && w.on && wants.get(box) === w && !w.url) {
+      w.url = URL.createObjectURL(b);
+      const img = new Image(); img.alt = ''; img.decoding = 'async'; img.src = w.url;
+      box.append(img); box.classList.add('has');
+    }
+  } catch (e) { noThumb.add(w.n.id + w.n.mtime); }
+  busy--; nextJob();
+}
+async function animated(n, blob) {
+  if (ext(n.name) === 'gif') return true;
+  if (ext(n.name) !== 'webp') return false;
+  const h = new Uint8Array(await blob.slice(0, 21).arrayBuffer());
+  return String.fromCharCode(...h.slice(12, 16)) === 'VP8X' && !!(h[20] & 2);
+}
+async function previewBlob(n) {
+  if (noThumb.has(n.id + n.mtime)) return null;
+  const old = await tx('meta', 'readonly', m => req(m.get('thumb:' + n.id)));
+  if (old && old.m === n.mtime) return old.b;
+  const raw = await getBlob(n.id), blob = raw.type === n.type ? raw : new Blob([raw], { type: n.type });
+  const isVideo = mediaKind(n.name) === 'video';
+  if (!isVideo && (n.size < 60000 || (n.size < 8 * 1048576 && await animated(n, blob)))) return blob; // moving pictures keep moving
+  const url = URL.createObjectURL(blob);
+  let el;
+  try {
+    if (isVideo) el = await videoFrame(url);
+    else { el = new Image(); el.src = url; await el.decode(); }
+    const w = el.videoWidth || el.naturalWidth, h = el.videoHeight || el.naturalHeight, k = Math.min(1, 320 / Math.min(w, h));
+    const c = document.createElement('canvas'); c.width = Math.max(1, Math.min(960, w * k)); c.height = Math.max(1, Math.min(960, h * k));
+    c.getContext('2d').drawImage(el, 0, 0, c.width, c.height);
+    const b = await new Promise(ok => c.toBlob(ok, 'image/webp', .8));
+    if (!b) throw Error('no preview');
+    setMeta('thumb:' + n.id, { m: n.mtime, b }).catch(() => {});
+    return b;
+  } finally { if (isVideo && el) { el.removeAttribute('src'); el.load(); } URL.revokeObjectURL(url); }
+}
+function videoFrame(url) {
+  return new Promise((ok, no) => {
+    const v = document.createElement('video');
+    const t = setTimeout(() => no(Error('slow')), 6000);
+    v.muted = true; v.playsInline = true; v.preload = 'auto';
+    v.onerror = () => { clearTimeout(t); no(Error('video')); };
+    v.onloadedmetadata = () => { v.currentTime = Math.min(1, (v.duration || 0) / 4) || .01; };
+    v.onseeked = () => { clearTimeout(t); ok(v); };
+    v.src = url; v.load();
+  });
+}
+/* Plays a video inside its own row or tile. */
+function stopInline() { if (!playing) return; const p = playing; playing = null; p.v.pause(); p.v.remove(); URL.revokeObjectURL(p.url); p.box.classList.remove('live'); p.li.classList.remove('playing'); p.li.querySelector('.play').textContent = '▶︎'; }
+async function playInline(box, n) {
+  const same = playing && playing.box === box; stopInline(); if (same) return;
+  const li = box.closest('li'), v = document.createElement('video');
+  v.playsInline = true; v.loop = true;
+  playing = { box, li, v, url: '' };
+  const raw = await getBlob(n.id);
+  if (!playing || playing.v !== v) return;
+  playing.url = v.src = URL.createObjectURL(raw.type === n.type ? raw : new Blob([raw], { type: n.type }));
+  box.append(v); box.classList.add('live'); li.classList.add('playing'); li.querySelector('.play').textContent = '■';
+  v.onerror = () => { if (playing && playing.v === v) { stopInline(); toast('This iPhone cannot play this video.'); } };
+  try { await v.play(); } catch (e) { if (e.name === 'NotAllowedError') { v.muted = true; await v.play(); } else if (e.name !== 'AbortError' && e.name !== 'NotSupportedError') throw e; }
+}
 async function openNode(n) {
   if (n.kind === 'folder') return openFolder(n.id);
   if (mediaKind(n.name)) return openMedia(n);
@@ -229,6 +345,7 @@ async function moveNode(n) {
 async function removeNode(n) {
   if (n.kind === 'folder') for (const c of await children(n.id)) await removeNode(c);
   await tx(['nodes', 'blobs', 'kv'], 'readwrite', (a, b, k) => { a.delete(n.id); b.delete(n.id); k.delete(IDBKeyRange.bound([n.id], [n.id, []])); });
+  if (n.kind === 'file') await tx('meta', 'readwrite', m => { m.delete('thumb:' + n.id); });
   if (n.kind === 'file' && isHtml(n.name)) { dropFrame(n.id); stores.delete(n.id); await dropGameDBs(n.id); }
 }
 async function dropGameDBs(id) {
@@ -333,7 +450,7 @@ async function loadStore(node) {
     if (stores.has(node.id)) return stores.get(node.id);
     stores.set(node.id, s);
   }
-  s.dark = !!node.dark;
+  s.dark = !!node.dark; s.inline = !node.fullVideo;
   return s;
 }
 let pending = new Map(), queued = false, retries = 0;
@@ -465,11 +582,13 @@ $('#viewMenu').onclick = async () => {
       { label: 'Reload', note: 'Games using normal browser storage carry on where they were', value: 'reload' },
       { label: 'Start again', note: 'Back to the title screen. Saves are kept', value: 'fresh' },
       { label: n.dark ? 'Turn off page darkening' : 'Darken this page', value: 'dark' },
+      { label: n.fullVideo ? 'Play videos in the page' : 'Play videos full screen', note: n.fullVideo ? 'Now: full screen' : 'Now: in the page', value: 'video' },
       { label: 'Page size', note: Math.round((n.zoom || 1) * 100) + '%', value: 'zoom' },
       { label: 'View or edit code', value: 'code' }, { label: 'Game saves', value: 'saves' }]);
     if (c === 'reload') { dropFrame(id); await activate(id); }
     if (c === 'fresh') { dropFrame(id); const s = stores.get(id); for (const k of [...s.ss.keys()]) { s.ss.delete(k); HV.put(id, 'ss', k, null); } await activate(id); }
     if (c === 'dark') { n.dark = !n.dark; await putNode(n); stores.get(id).dark = n.dark; frames.get(id).contentWindow.__hvDark(n.dark); }
+    if (c === 'video') { n.fullVideo = !n.fullVideo; await putNode(n); stores.get(id).inline = !n.fullVideo; frames.get(id).contentWindow.__hvInline(!n.fullVideo); toast(n.fullVideo ? 'Videos will open full screen' : 'Videos will play in the page'); }
     if (c === 'zoom') { const z = await sheet('Page size', 'Smaller sizes help with pages made for computers.', [.4, .5, .67, .8, 1, 1.25, 1.5].map(v => ({ label: v * 100 + '%', value: v }))); if (z) { n.zoom = z; await putNode(n); zoom(frames.get(id), z); } }
     if (c === 'code') await openCode(n);
     if (c === 'saves') await savesMenu(n);
@@ -477,28 +596,70 @@ $('#viewMenu').onclick = async () => {
 };
 
 /* ---------- media ---------- */
-let mediaURL = null, mediaList = [], mediaAt = 0;
-async function openMedia(n) {
-  mediaList = listing.filter(x => x.kind === 'file' && mediaKind(x.name));
-  mediaAt = mediaList.findIndex(x => x.id === n.id); show('media'); await showMedia();
+let mediaList = [], mediaAt = 0;
+const loaded = new Map();   // file id -> Promise of {el, url}; the current file and its neighbours
+async function buildMedia(n) {
+  const blob = await getBlob(n.id), k = mediaKind(n.name), el = document.createElement(k === 'image' ? 'img' : k);
+  const url = URL.createObjectURL(blob.type === n.type ? blob : new Blob([blob], { type: n.type }));
+  if (k === 'image') { el.alt = n.name; el.draggable = false; }
+  else { el.controls = true; el.playsInline = true; el.loop = k === 'video'; el.preload = 'metadata'; }
+  el.onerror = () => el.replaceWith(Object.assign(document.createElement('p'), { textContent: 'This iPhone cannot show this file type.' }));
+  el.src = url;
+  return { el, url };
 }
-async function showMedia() {
-  const at = mediaAt, n = mediaList[at], blob = await getBlob(n.id);
-  if (at !== mediaAt) return;
-  if (mediaURL) URL.revokeObjectURL(mediaURL);
-  mediaURL = URL.createObjectURL(blob.type === n.type ? blob : new Blob([blob], { type: n.type }));
-  const k = mediaKind(n.name), el = document.createElement(k === 'image' ? 'img' : k);
-  if (k !== 'image') { el.controls = true; el.playsInline = true; el.loop = k === 'video'; el.preload = 'metadata'; } else el.alt = n.name;
-  el.onerror = () => { $('#mediaBox').replaceChildren(Object.assign(document.createElement('p'), { textContent: 'This iPhone cannot show this file type.' })); };
-  el.src = mediaURL;
-  $('#mediaBox').replaceChildren(el);
+const getMedia = n => { if (!loaded.has(n.id)) loaded.set(n.id, buildMedia(n)); return loaded.get(n.id); };
+function trimMedia(keep) {
+  for (const [id, p] of loaded) if (!keep.has(id)) { loaded.delete(id); p.then(x => { if (x.el.pause) x.el.pause(); URL.revokeObjectURL(x.url); }, () => {}); }
+}
+async function openMedia(n) {
+  stopInline();
+  mediaList = listing.filter(x => x.kind === 'file' && mediaKind(x.name));
+  mediaAt = mediaList.findIndex(x => x.id === n.id); show('media'); await showMedia(0);
+}
+async function showMedia(dir) {
+  const at = mediaAt, n = mediaList[at], near = [mediaList[at - 1], mediaList[at + 1]].filter(Boolean);
+  trimMedia(new Set([n, ...near].map(x => x.id)));
   $('#mediaName').textContent = n.name; $('#mediaCount').textContent = `${at + 1} of ${mediaList.length}`;
   $('#prev').disabled = at === 0; $('#next').disabled = at === mediaList.length - 1;
+  const { el } = await getMedia(n);
+  if (at !== mediaAt || state.view !== 'media') return;
+  const old = $('#slide').firstElementChild; if (old && old !== el && old.pause) old.pause();
+  const slide = $('#slide'); slide.replaceChildren(el);
+  slide.style.transition = 'none'; slide.style.transform = `translateX(${dir * 60}%)`; slide.offsetWidth;
+  slide.style.transition = ''; slide.style.transform = '';
+  for (const x of near) if (mediaKind(x.name) === 'image') getMedia(x).catch(() => {});
 }
-$('#prev').onclick = () => { mediaAt--; showMedia().catch(fail); };
-$('#next').onclick = () => { mediaAt++; showMedia().catch(fail); };
-$('#mediaBack').onclick = () => { $('#mediaBox').replaceChildren(); if (mediaURL) URL.revokeObjectURL(mediaURL); mediaURL = null; show('library'); };
+function stepMedia(d) {
+  const to = mediaAt + d; if (to < 0 || to >= mediaList.length) return false;
+  $('#slide').querySelectorAll('video,audio').forEach(m => m.pause());
+  mediaAt = to; showMedia(d).catch(fail); return true;
+}
+$('#prev').onclick = () => stepMedia(-1);
+$('#next').onclick = () => stepMedia(1);
+$('#mediaBack').onclick = () => { $('#slide').replaceChildren(); trimMedia(new Set()); show('library'); };
 $('#mediaShare').onclick = () => shareNode(mediaList[mediaAt]).catch(fail);
+document.addEventListener('keydown', e => { if (state.view === 'media' && !e.target.closest('video,audio')) { if (e.key === 'ArrowLeft') stepMedia(-1); if (e.key === 'ArrowRight') stepMedia(1); } });
+{ // swipe left or right; the bottom strip of a player stays free for its scrubber
+  const box = $('#mediaBox'), slide = $('#slide'); let s = null;
+  box.addEventListener('touchstart', e => {
+    s = null; if (e.touches.length !== 1 || (window.visualViewport && visualViewport.scale > 1.05)) { slide.style.transition = slide.style.transform = ''; return; }
+    const t = e.touches[0], m = e.target.closest('video,audio');
+    if (m && (m.tagName === 'AUDIO' || t.clientY > m.getBoundingClientRect().bottom - 64)) return;
+    s = { x: t.clientX, y: t.clientY, dx: 0, go: false };
+  }, { passive: true });
+  box.addEventListener('touchmove', e => {
+    if (!s) return; const t = e.touches[0], dx = t.clientX - s.x, dy = t.clientY - s.y;
+    if (!s.go) { if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return; if (Math.abs(dy) > Math.abs(dx)) { s = null; return; } s.go = true; slide.style.transition = 'none'; }
+    e.preventDefault(); s.dx = dx;
+    const edge = (dx > 0 && mediaAt === 0) || (dx < 0 && mediaAt === mediaList.length - 1);
+    slide.style.transform = `translateX(${edge ? dx / 4 : dx}px)`;
+  }, { passive: false });
+  const end = e => {
+    if (!s || !s.go) { s = null; return; } const dx = s.dx; s = null; slide.style.transition = '';
+    if (e.type === 'touchcancel' || Math.abs(dx) < 50 || !stepMedia(dx < 0 ? 1 : -1)) slide.style.transform = '';
+  };
+  box.addEventListener('touchend', end); box.addEventListener('touchcancel', end);
+}
 
 /* ---------- code ---------- */
 let ed = null, edNode = null, edFrom = 'library', dirty = false, editorJS = null, edLocked = false;
@@ -537,8 +698,9 @@ $('#codeView').onclick = async () => { try { if (dirty) await saveCode(); const 
 
 /* ---------- start ---------- */
 (async () => {
-  setTheme(document.documentElement.dataset.theme || 'light');
+  setTheme(document.documentElement.dataset.theme || 'light'); setLook({});
   if (!('serviceWorker' in navigator)) return toast('Open this page in Safari over https, not in a private tab.', 0);
+  if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => toast('An update is ready. Close the app and open it again.', 8000));
   navigator.serviceWorker.register('sw.js').catch(fail);
   const s = await tx('meta', 'readonly', m => req(m.get('state')));
   if (s) { state.tabs = (await Promise.all(s.tabs.map(getNode))).filter(Boolean); state.active = s.active; }
@@ -548,5 +710,5 @@ $('#codeView').onclick = async () => { try { if (dirty) await saveCode(); const 
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent), app = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   $('#install').hidden = !(ios && !app);
   const e = navigator.storage && navigator.storage.estimate && await navigator.storage.estimate();
-  if (e && e.quota) $('#space').textContent = `${size(e.usage)} used of about ${size(e.quota)} available to this app`;
+  if (e && e.quota) $('#space').textContent = `${size(e.usage)} used of about ${size(e.quota)} available to this app · Version ${VERSION}`;
 })().catch(fail);

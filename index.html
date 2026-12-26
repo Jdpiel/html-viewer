@@ -45,6 +45,36 @@ i.dir{color:var(--k2)}i.html{color:var(--k1)}i.media{color:var(--k3)}i.other{col
 .row span{min-width:0;flex:1}
 .row b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;font-weight:500}
 small{display:block;color:var(--dim);font-size:13px}
+/* layout switch, icons and previews */
+#look{display:flex;justify-content:space-between;margin-bottom:12px}
+.seg{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}
+#look button{min-height:44px;padding:0 16px;font-size:15px;color:var(--dim)}
+.chip{border:1px solid var(--line);border-radius:10px;background:var(--card)}
+#look [aria-pressed=true]{background:var(--acc);color:var(--on);font-weight:600}
+#list li{position:relative}
+.row i{position:relative;overflow:hidden}
+.row i img,.row i video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:var(--line)}
+.row i.has{border-color:transparent}
+.pv .row i{width:64px;height:64px}
+.pv li:not(.dir){contain-intrinsic-size:auto 85px}
+.play{position:absolute;left:22px;top:50%;width:44px;height:44px;margin-top:-22px;border-radius:50%;background:#000a;color:#fff;font-size:15px}
+#list:not(.grid) .playing{flex-wrap:wrap}
+#list:not(.grid) .playing .row{flex-basis:calc(100% - 48px);flex-wrap:wrap}
+#list:not(.grid) .playing .row i{width:100%;height:auto;aspect-ratio:16/9;margin-left:0}
+#list:not(.grid) .playing .play{top:20px;margin:0;left:20px}
+.playing .row i video{object-fit:contain;background:#000}
+#list.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px;background:none;border-radius:0;overflow:visible}
+.grid li{flex-direction:column;background:var(--card);border-radius:12px;overflow:hidden;contain-intrinsic-size:auto 160px}
+#list.grid li+li{border-top:0}
+.grid .row{flex-direction:column;gap:6px;padding:0 0 9px;justify-content:flex-start;width:100%}
+.grid .row i{width:100%;height:auto;aspect-ratio:1;border:0;border-radius:0;background:color-mix(in srgb,currentColor 11%,transparent);font-size:17px}
+.grid .row span{width:100%;flex:none;padding:0 9px;text-align:center}
+.grid .row b{font-size:13px;line-height:1.3}.grid .row small{font-size:11px}
+.grid .more{position:absolute;right:0;top:0;width:44px;height:44px;color:#fff;font-size:18px;text-shadow:0 0 4px #000}
+.grid .more::before{content:"";position:absolute;inset:8px;border-radius:50%;background:#0008;z-index:-1}
+.grid .more{z-index:0}
+.grid .playing .play{opacity:.35}
+.grid .play{left:50%;top:0;margin:calc(50% - 22px) 0 0 -22px}
 .more{width:48px;color:var(--dim);font-size:22px}
 .note{background:var(--card);border-left:4px solid var(--k2);border-radius:8px;padding:12px 14px;margin-bottom:12px;font-size:15px}
 #empty{text-align:center;padding:14vh 20px 40px}
@@ -81,7 +111,8 @@ small{display:block;color:var(--dim);font-size:13px}
 .cm-editor .cm-button{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:7px 11px}
 .tok-keyword,.tok-typeName{color:var(--k1)}.tok-string,.tok-string2{color:var(--k2)}.tok-propertyName,.tok-number,.tok-bool,.tok-atom{color:var(--k3)}.tok-comment,.tok-meta,.tok-punctuation{color:var(--k4)}
 /* media */
-#mediaBox{flex:1;min-height:0;display:grid;place-items:center;padding:8px;overflow:hidden;background:var(--bg)}
+#mediaBox{flex:1;min-height:0;overflow:hidden;background:var(--bg);touch-action:pan-y pinch-zoom}
+#slide{width:100%;height:100%;padding:8px;display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr);place-items:center;transition:transform .18s ease-out}
 #mediaBox img,#mediaBox video{max-width:100%;max-height:100%;min-height:0;object-fit:contain}
 #mediaBox audio{width:min(100%,420px)}
 #media .foot{justify-content:space-between;border:0;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
@@ -107,6 +138,7 @@ small{display:block;color:var(--dim);font-size:13px}
   <div id="scroll">
     <p id="install" class="note" hidden>Add this to your Home Screen before importing anything: tap Share, then Add to Home Screen. The Home Screen app keeps its own files, so anything added here in Safari will not show up there.</p>
     <input id="filter" type="search" placeholder="Search this folder" aria-label="Search this folder" autocomplete="off">
+    <div id="look" role="group" aria-label="Layout"><span class="seg"><button id="asList">List</button><button id="asGrid">Icons</button></span><button id="asPrev" class="chip">Previews</button></div>
     <ul id="list"></ul>
     <p id="none" hidden>Nothing here matches that.</p>
     <section id="empty" hidden><h2>No files here yet</h2><p>Import an HTML file, or a ZIP that includes the game’s images and videos.</p><button id="emptyAdd" class="big">Add files</button></section>
@@ -124,7 +156,7 @@ small{display:block;color:var(--dim);font-size:13px}
 </section>
 <section id="media" class="view" aria-label="Media">
   <header class="bar"><button id="mediaBack" class="glyph" aria-label="Back">‹</button><h1 id="mediaName"></h1><button class="themeBtn glyph"></button><button id="mediaShare">Export</button></header>
-  <div id="mediaBox"></div>
+  <div id="mediaBox"><div id="slide"></div></div>
   <footer class="bar foot"><button id="prev">Previous</button><span id="mediaCount"></span><button id="next">Next</button></footer>
 </section>
 <div id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle"><div id="panel"><h2 id="sheetTitle"></h2><p id="sheetSub"></p><div id="sheetItems"></div><button id="sheetCancel">Cancel</button></div></div>

@@ -1,7 +1,7 @@
 /* HTML Viewer service worker.
    1. Keeps the app itself on the phone so it opens offline.
    2. Serves imported files at run/<fileId>/<path>, so a page can find its own images, videos and scripts. */
-const CACHE = 'html-viewer-v1';
+const CACHE = 'html-viewer-v2';
 const BASE = new URL('./', self.location).pathname;
 const RUN = BASE + 'run/';
 const SHELL = ['./', 'app.js', 'editor.js', 'manifest.webmanifest', 'icon.png'];
@@ -142,9 +142,10 @@ function shim() {
       key: i => [...m.keys()][i] ?? null
     };
     return new Proxy(Object.create(Storage.prototype), {
-      get: (t, k) => typeof k === 'symbol' ? Reflect.get(t, k) : k === 'length' ? m.size : Object.hasOwn(api, k) ? api[k] : m.has(k) ? m.get(k) : k === 'toString' ? () => '[object Storage]' : undefined,
+      // hasOwnProperty, toString and friends must exist here just as on real storage: SugarCube 2 calls them.
+      get: (t, k) => k === 'length' ? m.size : Object.hasOwn(api, k) ? api[k] : k in t ? Reflect.get(t, k) : m.get(k),
       set: (t, k, v) => { api.setItem(k, v); return true; },
-      has: (t, k) => typeof k === 'string' && (k === 'length' || Object.hasOwn(api, k) || m.has(k)),
+      has: (t, k) => k in t || m.has(k),
       deleteProperty: (t, k) => { api.removeItem(k); return true; },
       defineProperty: (t, k, d) => { api.setItem(k, d.value); return true; },
       ownKeys: () => [...m.keys()],
@@ -238,6 +239,19 @@ function shim() {
     const ua = navigator.userAgent + ' Safari/604.1';
     Object.defineProperty(Navigator.prototype, 'userAgent', { configurable: true, get: () => ua });
   }
+
+  // iPhone opens videos full screen unless they are marked to play in the page.
+  let inline = S.inline !== false;
+  const mark = v => { for (const a of ['playsinline', 'webkit-playsinline']) { if (inline && !v.hasAttribute(a)) { v.setAttribute(a, ''); v.__hv = true; } else if (!inline && v.__hv) v.removeAttribute(a); } };
+  const play = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function () { if (this instanceof HTMLVideoElement) mark(this); return play.call(this); };
+  new MutationObserver(list => {
+    for (const r of list) for (const n of r.addedNodes) {
+      if (n instanceof HTMLVideoElement) mark(n);
+      else if (n.firstElementChild) n.querySelectorAll('video').forEach(mark);
+    }
+  }).observe(document, { childList: true, subtree: true });
+  window.__hvInline = on => { inline = on; document.querySelectorAll('video').forEach(mark); };
 
   // "Darken page"
   window.__hvDark = on => {
