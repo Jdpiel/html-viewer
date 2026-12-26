@@ -88,7 +88,7 @@ const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path')
 const putNode = node => nodeTx(['nodes'], n => req(n.put(node)), () => memPut(node));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
-const VERSION = 13;
+const VERSION = 14;
 async function writeFile(parent, name, blob) {
   return nodeTx(['nodes', 'blobs'], async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
@@ -178,7 +178,7 @@ function setBare(on) {
   document.body.classList.toggle('bare', on);
   if (state.view === 'media' && pic.z > 1) setPic(pic.z, pic.x, pic.y); // keep a zoomed picture inside the new space
 }
-function show(view) { const was = state.view; state.view = view; if (view === 'library' && was !== view) requestAnimationFrame(backToSpot); if (view !== 'library') stopInline(); document.body.dataset.view = view; if (view !== 'viewer') document.body.classList.remove('full'); if (view !== 'media') setBare(false); }
+function show(view) { const was = state.view; state.view = view; if (view === 'viewer') pausePreviews(true); else if (was === 'viewer') pausePreviews(false); if (view !== 'library') stopInline(); document.body.dataset.view = view; if (view !== 'viewer') document.body.classList.remove('full'); if (view !== 'media') setBare(false); }
 function setTheme(t) {
   document.documentElement.dataset.theme = t;
   $('meta[name=theme-color]').content = t === 'dark' ? '#121614' : '#f3f5f1';
@@ -243,14 +243,25 @@ async function openFolder(id) {
   $('#filter').value = ''; drawPath(trail);
   if (id === 'root') { $('#folderName').textContent = 'Files'; $('#up').hidden = true; }
   else { const n = await getNode(id); $('#folderName').textContent = n.name; $('#up').hidden = false; $('#up').onclick = () => openFolder(n.parent); }
-  draw(); backToSpot();
+  const same = from === id; draw(); if (!same || $('#scroll').scrollTop !== (spots.get(cwd) || 0)) backToSpot();
 }
-let drawT = 0;
+let drawT = 0, drawn = '', rowEls = new Map(), fillTo = () => {};
+/* Tiles are square plus three lines of text. Working out the height exactly keeps the list from shifting. */
+function tileSize() {
+  const w = $('#scroll').clientWidth - 24, cols = Math.max(1, Math.floor((w + 10) / 114)), tile = (w - (cols - 1) * 10) / cols + 64;
+  $('#list').style.setProperty('--tile', tile + 'px');
+  return look.grid ? { cols, h: tile + 10 } : { cols: 1, h: look.previews ? 85 : 61 };
+}
+addEventListener('resize', () => tileSize());
+const signature = () => [cwd, look.grid, look.previews, mem.ready, $('#filter').value, ...listing.map(n => { const i = info(n); return n.id + n.name + i.size + '/' + i.files + '/' + n.mtime; })].join('|');
 function draw() {
+  const sig = signature();
+  if (sig === drawn) return; // nothing changed: leave the list exactly as it is
+  drawn = sig;
   const q = $('#filter').value.trim().toLowerCase();
   const rows = q ? listing.filter(n => n.name.toLowerCase().includes(q)) : listing;
   resetPreviews(); clearTimeout(drawT);
-  $('#list').className = look.grid ? 'grid' : ''; $('#list').classList.toggle('pv', look.previews);
+  $('#list').className = look.grid ? 'grid' : ''; $('#list').classList.toggle('pv', look.previews); const { cols, h } = tileSize(); rowEls = new Map();
   const add = part => { const f = document.createDocumentFragment(); for (const n of part) {
     const li = document.createElement('li'), b = document.createElement('button'), m = document.createElement('button');
     const [t, c] = icon(n);
@@ -260,15 +271,16 @@ function draw() {
     b.querySelector('small').textContent = n.kind === 'folder' ? !mem.ready ? 'Folder' : size(info(n).size) + (look.grid ? '' : ' · ' + count(info(n).files)) : size(n.size) + (look.grid ? '' : ' · ' + dates.format(n.mtime));
     m.className = 'more'; m.textContent = '⋯'; m.setAttribute('aria-label', 'More for ' + n.name);
     b.onclick = () => openNode(n).catch(fail); m.onclick = () => nodeMenu(n).catch(fail);
-    li.append(b, m); f.append(li);
+    li.append(b, m); f.append(li); rowEls.set(n.id, li);
     if (look.previews && n.kind === 'file' && /image|video/.test(mediaKind(n.name))) watchPreview(b.firstChild, n);
   } $('#list').append(f); };
   // Enough rows to fill the screen (and reach the remembered place) now, the rest straight after.
   $('#list').replaceChildren();
-  let at = Math.min(rows.length, Math.ceil(((spots.get(cwd) || 0) + 1600) / (look.grid ? 45 : 60)));
+  let at = Math.min(rows.length, Math.ceil(((spots.get(cwd) || 0) + 2 * innerHeight) / h) * cols);
   add(rows.slice(0, at));
   const more = () => { if (at >= rows.length) return; add(rows.slice(at, at += 250)); drawT = setTimeout(more, 16); };
   drawT = setTimeout(more, 60);
+  fillTo = i => { if (i >= at) { add(rows.slice(at, i + 60)); at = i + 60; } };
   $('#empty').hidden = listing.length > 0;
   $('#none').hidden = !(listing.length && !rows.length);
 }
@@ -288,12 +300,18 @@ $('#sort').onclick = async () => {
   const c = await sheet('Sort by', '', Object.entries(SORTS).map(([k, s]) => ({ label: s[0] + (k === look.sort ? ' ✓' : ''), note: s[1], value: k })));
   if (!c) return; setLook({ sort: c }); listing.sort(order()); draw(); $('#scroll').scrollTop = 0;
 };
-$('#asList').onclick = () => { setLook({ grid: false }); draw(); };
-$('#asGrid').onclick = () => { setLook({ grid: true }); draw(); };
+$('#asList').onclick = () => { setLook({ grid: false }); spots.delete(cwd); draw(); };
+$('#asGrid').onclick = () => { setLook({ grid: true }); spots.delete(cwd); draw(); };
 $('#asPrev').onclick = () => { setLook({ previews: !look.previews }); draw(); };
 
 /* Previews load only for rows on screen and are dropped again when they scroll away. */
-let seen = null, playing = null;
+let seen = null, playing = null, resting = false;
+/* While a game is open the thumbnails let go of their memory; the rows themselves stay put. */
+function pausePreviews(on) {
+  resting = on; if (!seen) return;
+  if (on) { seen.disconnect(); for (const [box, w] of wants) { w.on = false; clearPreview(box); } jobs.length = 0; for (const w of wants.values()) w.queued = false; }
+  else for (const box of wants.keys()) seen.observe(box);
+}
 const wants = new Map(), jobs = [], noThumb = new Set(); let busy = 0;
 function resetPreviews() {
   stopInline(); if (seen) seen.disconnect();
@@ -314,7 +332,7 @@ function watchPreview(box, n) {
     p.onclick = e => { e.stopPropagation(); playInline(box, n).catch(fail); };
     box.closest('li').append(p);
   }
-  seen.observe(box);
+  if (!resting) seen.observe(box);
 }
 function clearPreview(box) {
   const w = wants.get(box); if (!w || !w.url) return;
@@ -1012,7 +1030,16 @@ function stepMedia(d) {
 }
 $('#prev').onclick = () => stepMedia(-1);
 $('#next').onclick = () => stepMedia(1);
-$('#mediaBack').onclick = () => { $('#slide').replaceChildren(); trimMedia(new Set()); show('library'); };
+/* Swiped on to a file further down? Then the list moves just enough to show it. Otherwise it stays where it was. */
+function reveal(id) {
+  const i = listing.findIndex(n => n.id === id); if (i < 0) return;
+  fillTo(i); const li = rowEls.get(id); if (!li) return;
+  const a = $('#scroll').getBoundingClientRect(), b = li.getBoundingClientRect();
+  if (b.bottom > a.top + 20 && b.top < a.bottom - 20) return;
+  $('#scroll').scrollTop += b.top + b.height / 2 - (a.top + a.height / 2);
+}
+$('#mediaBack').onclick = () => {
+  const cur = mediaList[mediaAt]; if (cur) reveal(cur.id);  $('#slide').replaceChildren(); trimMedia(new Set()); show('library'); };
 $('#mediaShare').onclick = () => shareNode(mediaList[mediaAt]).catch(fail);
 document.addEventListener('keydown', e => { if (state.view === 'media' && !e.target.closest('video,audio')) { if (e.key === 'ArrowLeft') stepMedia(-1); if (e.key === 'ArrowRight') stepMedia(1); } });
 { // swipe left or right; the bottom strip of a player stays free for its scrubber
