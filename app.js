@@ -49,7 +49,7 @@ const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path')
 const putNode = node => tx('nodes', 'readwrite', n => req(n.put(node)));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
-const VERSION = 10;
+const VERSION = 11;
 async function writeFile(parent, name, blob) {
   return tx(['nodes', 'blobs'], 'readwrite', async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
@@ -135,7 +135,11 @@ async function give(blob, name) {
 /* ---------- views and theme ---------- */
 const state = { tabs: [], active: null, view: 'library' };
 const saveState = () => setMeta('state', { tabs: state.tabs.map(t => t.id), active: state.active, view: state.view === 'viewer' ? 'viewer' : 'library' }).catch(() => {});
-function show(view) { const was = state.view; state.view = view; if (view === 'library' && was !== view) requestAnimationFrame(backToSpot); if (view !== 'library') stopInline(); document.body.dataset.view = view; if (view !== 'viewer') document.body.classList.remove('full'); }
+function setBare(on) {
+  document.body.classList.toggle('bare', on);
+  if (state.view === 'media' && pic.z > 1) setPic(pic.z, pic.x, pic.y); // keep a zoomed picture inside the new space
+}
+function show(view) { const was = state.view; state.view = view; if (view === 'library' && was !== view) requestAnimationFrame(backToSpot); if (view !== 'library') stopInline(); document.body.dataset.view = view; if (view !== 'viewer') document.body.classList.remove('full'); if (view !== 'media') setBare(false); }
 function setTheme(t) {
   document.documentElement.dataset.theme = t;
   $('meta[name=theme-color]').content = t === 'dark' ? '#121614' : '#f3f5f1';
@@ -1128,17 +1132,29 @@ function setPic(z, x, y) {
   pic.z = z; pic.x = clamp(x, -mx, mx); pic.y = clamp(y, -my, my);
   img.style.transform = z === 1 ? '' : `translate(${pic.x}px,${pic.y}px) scale(${z})`;
 }
-{ let d = null, last = 0, lx = 0, ly = 0, tap = null; const box = $('#mediaBox');
+/* True where a tap belongs to the player's own buttons: the bar along the bottom, the top corners and the middle. */
+function onControls(el, x, y) {
+  const m = el.closest && el.closest('video,audio'); if (!m) return false;
+  if (m.tagName === 'AUDIO') return true;
+  const b = m.getBoundingClientRect();
+  return y > b.bottom - 72 || (y < b.top + 56 && (x < b.left + 110 || x > b.right - 110)) || Math.hypot(x - b.left - b.width / 2, y - b.top - b.height / 2) < 48;
+}
+{ let bareT = 0, d = null, last = 0, lx = 0, ly = 0, tap = null; const box = $('#mediaBox');
   box.addEventListener('touchstart', e => { const t = e.touches[0]; tap = e.touches.length === 1 ? { x: t.clientX, y: t.clientY, at: Date.now(), n: mediaAt } : null; d = pic.z > 1 && e.touches.length === 1 ? { x: t.clientX - pic.x, y: t.clientY - pic.y } : null; }, { passive: true });
-  box.addEventListener('touchmove', e => { const m = e.touches[0]; if (tap && Math.hypot(m.clientX - tap.x, m.clientY - tap.y) > 10) tap = null; if (d && e.touches.length === 1) { e.preventDefault(); setPic(pic.z, e.touches[0].clientX - d.x, e.touches[0].clientY - d.y); } }, { passive: false });
+  box.addEventListener('touchmove', e => { const m = e.touches[0]; if (tap && Math.hypot(m.clientX - tap.x, m.clientY - tap.y) > 10) tap = null; if (!tap) clearTimeout(bareT); if (d && e.touches.length === 1) { e.preventDefault(); setPic(pic.z, e.touches[0].clientX - d.x, e.touches[0].clientY - d.y); } }, { passive: false });
   box.addEventListener('touchend', e => {
     if (e.touches.length) return; const t = e.changedTouches[0], now = Date.now();
     // only two still, quick taps on the same picture count; swipes and pinches never do
     if (!tap || now - tap.at > 250 || tap.n !== mediaAt || Math.hypot(t.clientX - tap.x, t.clientY - tap.y) > 10) { last = 0; tap = null; return; }
+    clearTimeout(bareT);
     if (now - last < 320 && Math.hypot(t.clientX - lx, t.clientY - ly) < 30 && $('#slide img')) {
       const b = box.getBoundingClientRect(), cx = t.clientX - b.left - b.width / 2, cy = t.clientY - b.top - b.height / 2;
       pic.z > 1 ? setPic(1, 0, 0) : setPic(2.5, -cx * 1.5, -cy * 1.5); last = 0;
-    } else { last = now; lx = t.clientX; ly = t.clientY; }
+    } else {
+      last = now; lx = t.clientX; ly = t.clientY;
+      // a single tap hides or shows the bars, after a moment in case it is a double-tap
+      if (!onControls(e.target, lx, ly)) bareT = setTimeout(() => { if (state.view === 'media' && !sheetDone) setBare(!document.body.classList.contains('bare')); }, 330);
+    }
   });
 }
 

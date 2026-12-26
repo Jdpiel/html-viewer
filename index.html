@@ -139,6 +139,8 @@ small{display:block;color:var(--dim);font-size:13px}
 #mediaBox img,#mediaBox video{max-width:100%;max-height:100%;min-height:0;object-fit:contain}
 #mediaBox audio{width:min(100%,420px)}
 #media .foot{justify-content:space-between;border:0;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+/* tap a preview: nothing on screen but the preview */
+.bare #media .bar{display:none}.bare #topStrip,.bare #media,.bare #mediaBox{background-color:#000}.bare #slide{padding:0}
 #mediaCount{color:var(--dim);font-size:15px}
 /* storage */
 :root{--g1:#17694c;--g2:#c77d1e;--g3:#6a3d9a;--g4:#2b74b8;--g5:#7d8a83;--g6:#b8425a;--g7:#a9b5ae}
