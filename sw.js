@@ -1,7 +1,7 @@
 /* HTML Viewer service worker.
    1. Keeps the app itself on the phone so it opens offline.
    2. Serves imported files at run/<fileId>/<path>, so a page can find its own images, videos and scripts. */
-const CACHE = 'html-viewer-v11';
+const CACHE = 'html-viewer-v12';
 const BASE = new URL('./', self.location).pathname;
 const RUN = BASE + 'run/';
 const SHELL = ['./', 'app.js', 'editor.js', 'manifest.webmanifest', 'icon.png'];
@@ -59,6 +59,7 @@ function openDB() {
 }
 const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
 
+const lower = new Map();
 async function find(parts, retry = true) {
   try {
     const t = (await openDB()).transaction(['nodes', 'blobs']);
@@ -67,8 +68,13 @@ async function find(parts, retry = true) {
     for (const p of parts) {
       node = await req(nodes.index('path').get([parent, p]));
       if (!node) { // games made on Windows often get upper/lower case wrong
-        const low = p.toLowerCase();
-        node = (await req(nodes.index('parent').getAll(parent))).find(n => n.name.toLowerCase() === low);
+        // the folder's names are remembered for a few seconds, as a game may ask for many files at once
+        let c = lower.get(parent);
+        if (!c || Date.now() - c.at > 5000) {
+          c = { at: Date.now(), map: new Map((await req(nodes.index('parent').getAll(parent))).map(n => [n.name.toLowerCase(), n])) };
+          if (lower.size > 20) lower.clear(); lower.set(parent, c);
+        }
+        node = c.map.get(p.toLowerCase());
       }
       if (!node) return null;
       parent = node.id;

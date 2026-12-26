@@ -8,7 +8,9 @@ const mime = n => MIME[ext(n)] || 'application/octet-stream';
 const isHtml = n => /^(x?html?)$/.test(ext(n));
 const mediaKind = n => { const m = mime(n).split('/')[0]; return ['image', 'video', 'audio'].includes(m) ? m : ''; };
 const size = b => b < 1024 ? b + ' B' : b < 1048576 ? (b / 1024).toFixed(0) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : (b / 1073741824).toFixed(2) + ' GB';
-const byName = (a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) : a.kind === 'folder' ? -1 : 1);
+const collate = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;   // one shared copy: making one per comparison is slow
+const dates = new Intl.DateTimeFormat();
+const byName = (a, b) => (a.kind === b.kind ? collate(a.name, b.name) : a.kind === 'folder' ? -1 : 1);
 
 /* ---------- database ---------- */
 let dbp;
@@ -42,30 +44,67 @@ async function tx(stores, mode, fn, retry = true) {
     throw e;
   }
 }
-const getNode = id => tx('nodes', 'readonly', n => req(n.get(id)));
+/* File details (names, sizes, dates; never contents) are read once at start and then kept in memory,
+   so opening a folder costs the same however large the library is. Every change is written to both. */
+const mem = { writing: 0, saveT: 0, saved: false, ready: false, by: new Map(), kids: new Map(), late: [], loading: null, stale: true };
+function memPut(n) {
+  if (!mem.ready) { mem.late.push(() => memPut(n)); return; }
+  const old = mem.by.get(n.id); if (old && old.parent !== n.parent) mem.kids.get(old.parent).delete(n.id);
+  mem.by.set(n.id, { ...n }); let k = mem.kids.get(n.parent); if (!k) mem.kids.set(n.parent, k = new Set()); k.add(n.id); mem.stale = true;
+}
+function memDel(id) {
+  if (!mem.ready) { mem.late.push(() => memDel(id)); return; }
+  const old = mem.by.get(id); if (!old) return;
+  mem.by.delete(id); mem.kids.get(old.parent).delete(id); mem.kids.delete(id); mem.stale = true;
+}
+/* The list is also saved as one compact record, because reading thousands of separate ones at launch is slow.
+   Any change to a file deletes that record in the same transaction, so a stale copy can never be used. */
+async function nodeTx(stores, fn, after) {
+  mem.writing++; mem.saved = false;
+  try {
+    const out = await tx([...new Set([...stores, 'meta'])], 'readwrite', (...s) => { s[[...new Set([...stores, 'meta'])].indexOf('meta')].delete('index'); return fn(...s); });
+    after(out); return out;
+  } finally { mem.writing--; clearTimeout(mem.saveT); mem.saveT = setTimeout(saveIndex, 2500); }
+}
+function saveIndex() {
+  if (mem.saved || mem.writing || !mem.ready) return;
+  mem.saved = true; setMeta('index', JSON.stringify([...mem.by.values()])).catch(() => { mem.saved = false; });
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveIndex(); });
+function loadIndex() {
+  return mem.loading ||= (async () => {
+    const quick = await tx('meta', 'readonly', m => req(m.get('index')));
+    const all = quick ? JSON.parse(quick) : await tx('nodes', 'readonly', n => req(n.getAll()));
+    mem.saved = !!quick; if (!quick) mem.saveT = setTimeout(saveIndex, 1000);
+    for (const n of all) { mem.by.set(n.id, n); let k = mem.kids.get(n.parent); if (!k) mem.kids.set(n.parent, k = new Set()); k.add(n.id); }
+    mem.ready = true; for (const f of mem.late.splice(0)) f();
+  })().catch(e => { mem.loading = null; mem.by.clear(); mem.kids.clear(); throw e; });
+}
+const copy = n => (n ? { ...n } : undefined);
+const getNode = async id => (mem.ready ? copy(mem.by.get(id)) : tx('nodes', 'readonly', n => req(n.get(id))));
 const getBlob = id => tx('blobs', 'readonly', b => req(b.get(id)));
-const children = id => tx('nodes', 'readonly', n => req(n.index('parent').getAll(id)));
+const children = async id => (mem.ready ? [...(mem.kids.get(id) || [])].map(k => copy(mem.by.get(k))) : tx('nodes', 'readonly', n => req(n.index('parent').getAll(id))));
 const childNamed = (p, name) => tx('nodes', 'readonly', n => req(n.index('path').get([p, name])));
-const putNode = node => tx('nodes', 'readwrite', n => req(n.put(node)));
+const putNode = node => nodeTx(['nodes'], n => req(n.put(node)), () => memPut(node));
 const setMeta = (k, v) => tx('meta', 'readwrite', m => req(m.put(v, k)));
 
-const VERSION = 11;
+const VERSION = 12;
 async function writeFile(parent, name, blob) {
-  return tx(['nodes', 'blobs'], 'readwrite', async (n, b) => {
+  return nodeTx(['nodes', 'blobs'], async (n, b) => {
     const old = await req(n.index('path').get([parent, name]));
     if (old && old.kind === 'folder') throw Error(`There is already a folder called ${name}`);
     const node = { ...(old || { id: uid(), parent, name, kind: 'file' }), size: blob.size, type: mime(name), mtime: Date.now() };
     n.put(node); b.put(blob, node.id);
     return node;
-  });
+  }, memPut);
 }
 async function ensureFolder(parent, name) {
-  return tx('nodes', 'readwrite', async n => {
+  return nodeTx(['nodes'], async n => {
     const old = await req(n.index('path').get([parent, name]));
     if (old) return old;
     const node = { id: uid(), parent, name, kind: 'folder', mtime: Date.now() };
     n.put(node); return node;
-  });
+  }, memPut);
 }
 async function freeName(parent, name) {
   const used = new Set((await children(parent)).map(n => n.name));
@@ -152,8 +191,8 @@ document.querySelectorAll('.themeBtn').forEach(b => { b.onclick = () => setTheme
 /* ---------- sizes and sorting ---------- */
 let sums = new Map(), allNodes = [];   // folder id -> {size, files, mtime, opened}
 async function measure() {
-  allNodes = await tx('nodes', 'readonly', n => req(n.getAll()));
-  const by = new Map(allNodes.map(n => [n.id, n])); sums = new Map();
+  await loadIndex(); if (!mem.stale) return; mem.stale = false;
+  const by = mem.by; allNodes = [...by.values()]; sums = new Map();
   const at = id => { let s = sums.get(id); if (!s) sums.set(id, s = { size: 0, files: 0, mtime: 0, opened: 0 }); return s; };
   for (const n of allNodes) if (n.kind === 'file') {
     for (let p = n.parent; p; p = p === 'root' ? null : by.get(p) && by.get(p).parent) {
@@ -162,7 +201,7 @@ async function measure() {
   }
 }
 const info = n => n.kind === 'folder' ? { size: 0, files: 0, mtime: n.mtime, opened: 0, ...sums.get(n.id) } : { size: n.size, files: 1, mtime: n.mtime, opened: n.opened || 0 };
-const nameOnly = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+const nameOnly = (a, b) => collate(a.name, b.name);
 const SORTS = {
   name: ['Name', 'A to Z, folders first', byName],
   nameZ: ['Name', 'Z to A, folders first', (a, b) => (a.kind === b.kind ? nameOnly(b, a) : byName(a, b))],
@@ -177,7 +216,7 @@ const order = () => (SORTS[look.sort] || SORTS.name)[2];
 const count = n => n.toLocaleString() + (n === 1 ? ' file' : ' files');
 
 /* ---------- library ---------- */
-let cwd = 'root', listing = [];
+let cwd = 'root', listing = [], indexWait = false;
 const spots = new Map();   // folder id -> how far down it was scrolled
 $('#scroll').addEventListener('scroll', () => { if (state.view === 'library' && !$('#filter').value) spots.set(cwd, $('#scroll').scrollTop); }, { passive: true });
 const backToSpot = () => { $('#scroll').scrollTop = spots.get(cwd) || 0; };
@@ -194,7 +233,9 @@ function drawPath(trail) {
 }
 const icon = n => n.kind === 'folder' ? ['DIR', 'dir'] : isHtml(n.name) ? ['HTML', 'html'] : mediaKind(n.name) ? [mediaKind(n.name) === 'image' ? 'IMG' : mediaKind(n.name) === 'video' ? 'VID' : 'AUD', 'media'] : [(ext(n.name) || 'FILE').slice(0, 4).toUpperCase(), 'other'];
 async function openFolder(id) {
-  const kids = await children(id); await measure();
+  const kids = await children(id);
+  if (mem.ready) await measure();
+  else if (!indexWait) { indexWait = true; measure().then(() => { if (state.view === 'library') openFolder(cwd).catch(fail); }, fail); } // sizes appear once they are known
   const from = cwd, trail = [];
   if (id !== 'root') for (let n = await getNode(id); n; n = n.parent === 'root' ? null : await getNode(n.parent)) trail.unshift(n);
   if (id !== from && trail.some(n => n.parent === from)) spots.delete(id); // going deeper starts at the top; going back returns to your place
@@ -204,25 +245,30 @@ async function openFolder(id) {
   else { const n = await getNode(id); $('#folderName').textContent = n.name; $('#up').hidden = false; $('#up').onclick = () => openFolder(n.parent); }
   draw(); backToSpot();
 }
+let drawT = 0;
 function draw() {
   const q = $('#filter').value.trim().toLowerCase();
   const rows = q ? listing.filter(n => n.name.toLowerCase().includes(q)) : listing;
-  const f = document.createDocumentFragment();
-  resetPreviews();
+  resetPreviews(); clearTimeout(drawT);
   $('#list').className = look.grid ? 'grid' : ''; $('#list').classList.toggle('pv', look.previews);
-  for (const n of rows) {
+  const add = part => { const f = document.createDocumentFragment(); for (const n of part) {
     const li = document.createElement('li'), b = document.createElement('button'), m = document.createElement('button');
     const [t, c] = icon(n);
     b.className = 'row'; b.innerHTML = '<i></i><span><b></b><small></small></span>';
     b.firstChild.textContent = t; b.firstChild.className = c;
     b.querySelector('b').textContent = n.name;
-    b.querySelector('small').textContent = n.kind === 'folder' ? size(info(n).size) + (look.grid ? '' : ' · ' + count(info(n).files)) : size(n.size) + (look.grid ? '' : ' · ' + new Date(n.mtime).toLocaleDateString());
+    b.querySelector('small').textContent = n.kind === 'folder' ? !mem.ready ? 'Folder' : size(info(n).size) + (look.grid ? '' : ' · ' + count(info(n).files)) : size(n.size) + (look.grid ? '' : ' · ' + dates.format(n.mtime));
     m.className = 'more'; m.textContent = '⋯'; m.setAttribute('aria-label', 'More for ' + n.name);
     b.onclick = () => openNode(n).catch(fail); m.onclick = () => nodeMenu(n).catch(fail);
     li.append(b, m); f.append(li);
     if (look.previews && n.kind === 'file' && /image|video/.test(mediaKind(n.name))) watchPreview(b.firstChild, n);
-  }
-  $('#list').replaceChildren(f);
+  } $('#list').append(f); };
+  // Enough rows to fill the screen (and reach the remembered place) now, the rest straight after.
+  $('#list').replaceChildren();
+  let at = Math.min(rows.length, Math.ceil(((spots.get(cwd) || 0) + 1600) / (look.grid ? 45 : 60)));
+  add(rows.slice(0, at));
+  const more = () => { if (at >= rows.length) return; add(rows.slice(at, at += 250)); drawT = setTimeout(more, 16); };
+  drawT = setTimeout(more, 60);
   $('#empty').hidden = listing.length > 0;
   $('#none').hidden = !(listing.length && !rows.length);
 }
@@ -390,7 +436,7 @@ async function shareNode(n) {
   sheet(n.name, size(n.size), [{ label: 'Save to Files or share', run: () => give(blob, n.name).then(ok => ok && sheetDone && sheetDone()) }]);
 }
 async function moveNode(n) {
-  const all = await tx('nodes', 'readonly', s => req(s.getAll()));
+  await measure(); const all = allNodes;
   const kids = new Map(); all.forEach(x => { if (x.kind === 'folder') kids.set(x.parent, [...(kids.get(x.parent) || []), x]); });
   const opts = n.parent === 'root' ? [] : [{ label: 'Files (top level)', value: 'root' }];
   (function walk(p, pre) { for (const f of (kids.get(p) || []).sort(byName)) { if (f.id === n.id) continue; if (f.id !== n.parent) opts.push({ label: pre + f.name, value: f.id }); walk(f.id, pre + f.name + ' / '); } })('root', '');
@@ -433,12 +479,12 @@ const keptSaves = async () => (await tx('meta', 'readonly', m => req(m.getAll(ID
 const keptLabel = k => (k.folder ? k.folder + ' / ' : '') + k.name;
 /* Gives an imported file the identity of the deleted one, so all of its saves belong to it again. */
 async function adopt(node, k) {
-  dropFrame(node.id); stores.delete(node.id); stores.delete(k.id);
-  await tx(['nodes', 'blobs', 'kv', 'meta'], 'readwrite', async (n, b, kv, m) => {
+  dropFrame(node.id); stores.delete(node.id); stores.delete(k.id); let moved;
+  await nodeTx(['nodes', 'blobs', 'kv', 'meta'], async (n, b, kv, m) => {
     const now = await req(n.get(node.id)), blob = await req(b.get(node.id));
     n.delete(node.id); b.delete(node.id); kv.delete(IDBKeyRange.bound([node.id], [node.id, []]));
-    n.put({ ...now, id: k.id }); b.put(blob, k.id); m.delete('kept:' + k.id);
-  });
+    n.put(moved = { ...now, id: k.id }); b.put(blob, k.id); m.delete('kept:' + k.id);
+  }, () => { memDel(node.id); memPut(moved); });
   await dropGameDBs(node.id);
   for (const t of state.tabs) if (t.id === node.id) t.id = k.id;
   if (state.active === node.id) state.active = k.id;
@@ -457,7 +503,7 @@ async function offerKept(added) {
 async function removeNode(n, keep = new Set()) {
   if (n.kind === 'folder') for (const c of await children(n.id)) await removeNode(c, keep);
   dropFrame(n.id); const kept = keep.has(n.id);
-  await tx(['nodes', 'blobs', 'kv'], 'readwrite', (a, b, k) => { a.delete(n.id); b.delete(n.id); if (!kept) k.delete(IDBKeyRange.bound([n.id], [n.id, []])); });
+  await nodeTx(['nodes', 'blobs', 'kv'], (a, b, k) => { a.delete(n.id); b.delete(n.id); if (!kept) k.delete(IDBKeyRange.bound([n.id], [n.id, []])); }, () => memDel(n.id));
   if (n.kind === 'file') await tx('meta', 'readwrite', m => { m.delete('thumb:' + n.id); });
   if (n.kind === 'file' && isHtml(n.name)) { stores.delete(n.id); if (!kept) await dropGameDBs(n.id); }
 }
@@ -501,6 +547,7 @@ async function importFiles(files) {
     const c = await sheet(clash.length === 1 ? `${clash[0].name} already exists` : `${clash.length} files already exist`, '', [{ label: 'Replace', note: 'Game saves are kept', value: 'r' }, { label: 'Keep both', value: 'k' }]);
     if (!c) return; keep = c === 'k';
   }
+  await measure();
   let done = 0; const before = new Set(allNodes.map(n => n.id)), added = [];
   const got = n => { dropFrame(n.id); if (!before.has(n.id)) added.push(n); step(); };
   const step = () => { if (++done % 20 === 0) toast(`Importing… ${done} files`, 0); };
@@ -1201,6 +1248,7 @@ $('#codeView').onclick = async () => { try { if (dirty) await saveCode(); const 
   navigator.serviceWorker.register('sw.js').catch(fail);
   const s = await tx('meta', 'readonly', m => req(m.get('state')));
   if (s) { state.tabs = (await Promise.all(s.tabs.map(getNode))).filter(Boolean); state.active = s.active; }
+  await Promise.race([loadIndex(), new Promise(ok => setTimeout(ok, 250))]); // normally ready at once
   drawTabs();
   if (s && s.view === 'viewer' && state.tabs.some(t => t.id === s.active)) {
     // If the last two starts ended in a crash, open the file list instead of crashing again.
